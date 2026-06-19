@@ -279,11 +279,11 @@ async def _post_closure_announcements_to_group(bot, event) -> None:
 
 async def begin_ot_closure_with_admin_approval(bot, event_id: int, reason: str) -> None:
     """
-    Close signups for this OT, then DM all admins with list + CSV + approve/skip buttons.
+    Close signups for this OT, then DM all admins with the final list + CSV.
+    Admins review and post to the group manually.
     reason: 'deadline' | 'capacity'
     Idempotent per (reason, event_id) via cache.
     """
-    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
     from bot.utils import format_signup_list, generate_csv
 
     ck = _closure_prompt_cache_key(reason, event_id)
@@ -307,24 +307,14 @@ async def begin_ot_closure_with_admin_approval(bot, event_id: int, reason: str) 
 
     if reason == "deadline":
         title_line = "⏰ *Signup deadline reached*"
-        detail = "Signups are now *closed* for this OT. Review the list and CSV, then post the final list to the group when ready."
     else:
         title_line = "🎯 *Signup limit reached*"
-        detail = "This OT has reached its maximum number of signups. Review the list and CSV, then post the final list to the group when ready."
 
-    confirm_kb = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton(
-                    "✅ Post final list to group",
-                    callback_data=f"approve_closure:{event_id}",
-                ),
-                InlineKeyboardButton(
-                    "Skip (I'll handle it)",
-                    callback_data=f"skip_closure:{event_id}",
-                ),
-            ]
-        ]
+    admin_msg = (
+        f"{title_line}\n\n"
+        f"*{_esc(event.title)}* — signups are now *closed*.\n\n"
+        f"{signup_text}\n\n"
+        "_Review the list above and the attached CSV, then post to the group manually when ready._"
     )
 
     await _ensure_admins_loaded()
@@ -332,21 +322,14 @@ async def begin_ot_closure_with_admin_approval(bot, event_id: int, reason: str) 
 
     for admin_id in all_admin_ids:
         try:
-
-            async def _send_prompt(aid=admin_id):
-                return await bot.send_message(
-                    chat_id=aid,
-                    text=(
-                        f"{title_line}\n\n"
-                        f"*{_esc(event.title)}*\n\n"
-                        f"{detail}\n\n"
-                        f"{signup_text}"
-                    ),
-                    parse_mode=ParseMode.MARKDOWN,
-                    reply_markup=confirm_kb,
-                )
-
-            await _tg_call(_send_prompt)
+            for part in split_text_for_telegram_messages(admin_msg):
+                async def _send_prompt(aid=admin_id, text=part):
+                    return await bot.send_message(
+                        chat_id=aid,
+                        text=text,
+                        parse_mode=ParseMode.MARKDOWN,
+                    )
+                await _tg_call(_send_prompt)
 
             async def _send_csv(aid=admin_id):
                 return await bot.send_document(
@@ -356,64 +339,39 @@ async def begin_ot_closure_with_admin_approval(bot, event_id: int, reason: str) 
                     caption=f"📊 Export — *{_esc(event.title)}*",
                     parse_mode=ParseMode.MARKDOWN,
                 )
-
             await _tg_call(_send_csv)
         except Exception as exc:
-            logger.warning(f"Could not DM admin {admin_id} closure prompt: {exc}")
+            logger.warning(f"Could not DM admin {admin_id} final list: {exc}")
 
-    logger.info(f"OT {event_id} closed ({reason}); admin approval prompt sent.")
+    logger.info(f"OT {event_id} closed ({reason}); final list sent to admins.")
 
 
 async def approve_closure_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Legacy handler — the 'Post to group' button is no longer used.
+    The final list is now always sent directly to admins for manual posting."""
     query = update.callback_query
     await query.answer()
     if not is_admin(query.from_user.id):
         await query.answer("Not authorised.", show_alert=True)
         return
-
-    try:
-        event_id = int(query.data.split(":", 1)[1])
-    except (IndexError, ValueError):
-        await query.edit_message_text("Invalid selection.")
-        return
-
-    posted_key = _group_posted_cache_key(event_id)
-    if not cache.add(posted_key, "1", timeout=86400 * 30):
-        await query.edit_message_text("Final list was already posted to the group.")
-        return
-
-    event = await _get_event(event_id)
-    if not event:
-        cache.delete(posted_key)
-        await query.edit_message_text("This OT event no longer exists.")
-        return
-
-    await _post_closure_announcements_to_group(context.bot, event)
-
     await query.edit_message_text(
-        f"✅ Final list for *{_esc(event.title)}* has been posted to the group.",
+        "ℹ️ This button is no longer active.\n\n"
+        "The final signup list and CSV have already been sent to all admins. "
+        "Please post to the group manually when ready.",
         parse_mode=ParseMode.MARKDOWN,
     )
 
 
 async def skip_closure_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Legacy handler — the 'Skip' button is no longer used."""
     query = update.callback_query
     await query.answer()
     if not is_admin(query.from_user.id):
         await query.answer("Not authorised.", show_alert=True)
         return
-
-    try:
-        event_id = int(query.data.split(":", 1)[1])
-    except (IndexError, ValueError):
-        await query.edit_message_text("Invalid selection.")
-        return
-
-    event = await _get_event(event_id)
-    title = _esc(event.title) if event else "this OT"
     await query.edit_message_text(
-        f"Skipped posting for *{title}*.\n\n"
-        "Signups are already closed. You can share the CSV manually or ask another admin to post.",
+        "ℹ️ This button is no longer active.\n\n"
+        "The final signup list and CSV have been sent to all admins. Post to the group manually when ready.",
         parse_mode=ParseMode.MARKDOWN,
     )
 
@@ -930,7 +888,7 @@ async def _send_close_confirmation_prompt(target, event, use_edit: bool = False)
     )
     text = (
         f"Are you sure you want to close *{_esc(event.title)}* now?\n\n"
-        "This will post the closed list to group and send CSV to admins."
+        "The final signup list and CSV will be sent to all admins privately for review."
     )
     if use_edit:
         await target.edit_message_text(
@@ -971,26 +929,39 @@ async def close_signup_confirm_callback(update: Update, context: ContextTypes.DE
 
     await _close_signup_for_event(event, context)
     await query.edit_message_text(
-        f"✅ *{_esc(event.title)}* has been closed. Results posted to group and CSV sent to admins.",
+        f"✅ *{_esc(event.title)}* has been closed. The final list and CSV have been sent to all admins for review.",
         parse_mode=ParseMode.MARKDOWN,
     )
 
 
 async def _close_signup_for_event(event, context):
-    """Close one OT event, post final list to group, DM CSV to admins."""
+    """Close one OT event and DM the final list + CSV to all admins for manual review."""
     signups = await _get_signups(event)
     await _close_event(event)
 
-    from bot.utils import generate_csv, _esc
+    from bot.utils import generate_csv, format_signup_list, _esc
+    signup_text = format_signup_list(event, signups)
     csv_bytes = generate_csv(event, signups)
     csv_filename = f"ot_{event.id}_{event.title.replace(' ', '_')[:30]}.csv"
 
-    await _post_closure_announcements_to_group(context.bot, event)
+    admin_msg = (
+        f"🔒 *OT CLOSED — Final Signup List*\n\n"
+        f"{signup_text}\n\n"
+        "_Review the list above and the attached CSV, then post to the group manually when ready._"
+    )
 
     await _ensure_admins_loaded()
     all_admin_ids = set(list(settings.ADMIN_IDS) + list(_dynamic_admins))
     for admin_id in all_admin_ids:
         try:
+            for part in split_text_for_telegram_messages(admin_msg):
+                async def _send_list(aid=admin_id, text=part):
+                    return await context.bot.send_message(
+                        chat_id=aid,
+                        text=text,
+                        parse_mode=ParseMode.MARKDOWN,
+                    )
+                await _tg_call(_send_list)
 
             async def _send_export(aid=admin_id):
                 return await context.bot.send_document(
@@ -1000,7 +971,6 @@ async def _close_signup_for_event(event, context):
                     caption=f"📊 Export for *{_esc(event.title)}*",
                     parse_mode=ParseMode.MARKDOWN,
                 )
-
             await _tg_call(_send_export)
         except Exception as exc:
             logger.warning(f"Could not DM admin {admin_id}: {exc}")
