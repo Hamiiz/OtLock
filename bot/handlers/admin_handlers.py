@@ -395,7 +395,9 @@ def closure_approval_keyboard(event_id: int) -> InlineKeyboardMarkup:
                 callback_data=f"approve_closure:{event_id}",
             ),
         ],
-        [InlineKeyboardButton("Dismiss", callback_data=f"skip_closure:{event_id}")],
+        [InlineKeyboardButton(
+            "⏸ Keep for later", callback_data=f"skip_closure:{event_id}"
+        )],
     ])
 
 
@@ -713,17 +715,23 @@ async def approve_closure_callback(update: Update, context: ContextTypes.DEFAULT
 
 
 async def skip_closure_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Admin dismissed the publish button; the DM is kept for reference."""
+    """Keep the final-list review available for a later publish."""
     query = update.callback_query
-    await _answer_query(query)
     await _ensure_admins_loaded()
     if not is_admin(query.from_user.id):
         await _deny_callback(query)
         return
-    await query.edit_message_text(
-        "Dismissed. The final list is still available here; "
-        "post to the group manually when ready."
-    )
+    await _answer_query(query, "Kept for later — you can post from this message.")
+
+    try:
+        event_id = int(query.data.split(":", 1)[1])
+    except (IndexError, ValueError):
+        await query.edit_message_text("Invalid closure request.")
+        return
+
+    # Re-render the review instead of replacing it with plain text: dismissing
+    # must never hide the list or the publish/edit buttons.
+    await _show_closure_review(query, event_id, editing=False)
 
 
 def _job_queue_from(source):

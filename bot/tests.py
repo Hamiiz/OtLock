@@ -27,6 +27,7 @@ from bot.handlers.admin_handlers import (
     publish_reviewed_event,
     receive_classes_text,
     receive_deadline,
+    skip_closure_callback,
     _delete_old_events,
     _find_old_closed_events,
 )
@@ -377,9 +378,12 @@ class OTRegressionTests(TestCase):
     def test_closure_keyboard_offers_edit_and_once_only_group_post(self):
         kb = closure_approval_keyboard(7)
         callbacks = [btn.callback_data for row in kb.inline_keyboard for btn in row]
+        labels = [btn.text for row in kb.inline_keyboard for btn in row]
         self.assertIn("closure_edit:7", callbacks)
         self.assertIn("approve_closure:7", callbacks)
         self.assertIn("skip_closure:7", callbacks)
+        self.assertIn("⏸ Keep for later", labels)
+        self.assertNotIn("Dismiss", labels)
 
     def test_publish_reviewed_event_sends_deeplink_and_schedules_deadline(self):
         class FakeJobQueue:
@@ -486,6 +490,37 @@ class OTRegressionTests(TestCase):
         self.assertTrue(
             kwargs["reply_markup"].inline_keyboard[0][0].callback_data.startswith("closure_edit:")
         )
+
+    def test_keep_for_later_keeps_review_and_publish_buttons(self):
+        event = self._make_event("Keep For Later OT")
+        OTSignup.objects.create(
+            agent=self.agent,
+            ot_event=event,
+            day="Monday",
+            hours=2.0,
+            class_type="IB",
+        )
+        query = AsyncMock()
+        query.data = f"skip_closure:{event.id}"
+        query.from_user = SimpleNamespace(id=9999)
+        query.edit_message_text = AsyncMock()
+
+        with override_settings(ADMIN_IDS=[9999]):
+            async_to_sync(skip_closure_callback)(
+                Update(update_id=6, callback_query=query), SimpleNamespace()
+            )
+
+        call = query.edit_message_text.await_args
+        self.assertIn("Final Signup List", call.args[0])
+        self.assertIn("Agent One", call.args[0])
+        callbacks = [
+            btn.callback_data
+            for row in call.kwargs["reply_markup"].inline_keyboard
+            for btn in row
+        ]
+        self.assertIn(f"approve_closure:{event.id}", callbacks)
+        self.assertIn(f"closure_edit:{event.id}", callbacks)
+        self.assertIn(f"skip_closure:{event.id}", callbacks)
 
     def test_closure_remove_callback_deletes_signup_and_notifies_agent(self):
         event = self._make_event("Closure Edit")
