@@ -98,6 +98,7 @@ uvicorn tgbot.asgi:application --reload --port 8000
 | `/summary` | Day-by-day summary for a selected OT. |
 | `/export` | CSV export for a selected OT. |
 | `/cancelot` | Delete an OT event and all its signups (admin only). |
+| `/cleanup [days]` | Preview and delete closed OT events older than N days (default 30) and their signups, after confirmation. Open events are never deleted. |
 | `/listadmins` | View the currently registered group of dynamic bot administrators. |
 | `/addadmin` / `/removeadmin`  | Add or remove admin privileges dynamically. |
 

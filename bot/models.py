@@ -42,6 +42,9 @@ class OTEvent(models.Model):
         null=True, blank=True,
         help_text="Auto-close after this UTC datetime (null = no deadline)"
     )
+    # When signups were actually closed. Legacy rows fall back to deadline or
+    # created_at for cleanup purposes.
+    closed_at = models.DateTimeField(null=True, blank=True)
     # The group chat where the announcement was posted
     group_chat_id = models.BigIntegerField()
     # Message ID of the announcement so we can reference it later

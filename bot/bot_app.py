@@ -24,6 +24,8 @@ from bot.handlers.admin_handlers import (
     remove_back_to_agents,
     cancel_event_start,
     cancel_event_confirm,
+    cleanup_old_events,
+    cleanup_callback,
     summary_ot,
     export_ot,
     add_admin_cmd,
@@ -143,6 +145,7 @@ def get_ptb_application():
         app.add_handler(CommandHandler("status", status_ot, filters=filters.ChatType.PRIVATE))
         app.add_handler(CommandHandler("remove", remove_ot_start, filters=filters.ChatType.PRIVATE))
         app.add_handler(CommandHandler("cancelot", cancel_event_start, filters=filters.ChatType.PRIVATE))
+        app.add_handler(CommandHandler("cleanup", cleanup_old_events, filters=filters.ChatType.PRIVATE))
         app.add_handler(CommandHandler("myot", my_ot, filters=filters.ChatType.PRIVATE))
         app.add_handler(CommandHandler("summary", summary_ot, filters=filters.ChatType.PRIVATE))
         app.add_handler(CommandHandler("export", export_ot, filters=filters.ChatType.PRIVATE))
@@ -162,6 +165,8 @@ def get_ptb_application():
         app.add_handler(CallbackQueryHandler(remove_back_to_agents, pattern=r"^rm_agent_back:"))
         app.add_handler(CallbackQueryHandler(cancel_event_confirm, pattern=r"^cancelot_confirm:"))
         app.add_handler(CallbackQueryHandler(cancel_event_confirm, pattern=r"^cancelot_abort$"))
+        app.add_handler(CallbackQueryHandler(cleanup_callback, pattern=r"^cleanup_confirm:"))
+        app.add_handler(CallbackQueryHandler(cleanup_callback, pattern=r"^cleanup_cancel:"))
         app.add_handler(CallbackQueryHandler(remove_admin_callback, pattern=r"^rmadmin:"))
         app.add_handler(CallbackQueryHandler(close_signup_selected, pattern=r"^close_event:"))
         app.add_handler(CallbackQueryHandler(close_signup_confirm_callback, pattern=r"^close_confirm:"))

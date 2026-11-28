@@ -39,6 +39,7 @@ class Command(BaseCommand):
                 BotCommand("cancel", "Leave the signup wizard"),
                 BotCommand("help", "Show bot help"),
                 BotCommand("cancelot", "Delete OT event (Admin)"),
+                BotCommand("cleanup", "Delete old closed OTs (Admin)"),
                 BotCommand("newot", "Create a new OT Event (Admin)"),
                 BotCommand("editot", "Edit active OT Event (Admin)"),
                 BotCommand("closesignup", "Close active OT (Admin)"),

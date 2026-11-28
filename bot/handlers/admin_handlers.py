@@ -17,6 +17,7 @@ from __future__ import annotations
 import csv
 import io
 import logging
+import secrets
 from datetime import timedelta
 from io import BytesIO
 
@@ -38,6 +39,7 @@ from telegram.error import TimedOut, NetworkError, BadRequest
 
 from django.conf import settings
 from django.core.cache import cache
+from django.db.models import Count
 from django.utils import timezone
 from bot.models import OTEvent, OTSignup, default_allowed_classes
 from bot.utils import (
@@ -318,6 +320,7 @@ def _get_closure_signup_details(event_id: int, signup_id: int):
 @sync_to_async
 def _close_event(event):
     event.is_open = False
+    event.closed_at = timezone.now()
     event.save()
 
 
@@ -376,7 +379,9 @@ def _group_posted_cache_key(event_id: int) -> str:
 @sync_to_async
 def _close_event_if_still_open(event_id: int) -> bool:
     """Return True if we closed an open event, False if already closed/missing."""
-    updated = OTEvent.objects.filter(pk=event_id, is_open=True).update(is_open=False)
+    updated = OTEvent.objects.filter(pk=event_id, is_open=True).update(
+        is_open=False, closed_at=timezone.now()
+    )
     return updated > 0
 
 
@@ -1101,6 +1106,32 @@ async def classes_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return await _show_admin_review(query, context, use_edit=True)
 
 
+async def receive_classes_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Text fallback for class selection when the inline picker is unavailable."""
+    text = (update.message.text or "").strip()
+    if text.lower() in ("all", "any", "skip", "/skip", "0"):
+        selected = default_allowed_classes()
+    else:
+        label_to_code = {label.lower(): code for code, label in CLASS_TYPES}
+        codes = []
+        for part in text.split(","):
+            part = part.strip().lower()
+            if not part:
+                continue
+            code = part.upper() if part.upper() in dict(CLASS_TYPES) else label_to_code.get(part)
+            if code:
+                codes.append(code)
+        selected = normalize_class_codes(codes)
+    if not selected:
+        await update.message.reply_text(
+            "Please name at least one class, e.g. `IB, Supervisor`, or type `all`.",
+            parse_mode=ParseMode.MARKDOWN,
+        )
+        return ASK_CLASSES
+    context.user_data["admin_final_allowed_classes"] = selected
+    return await _show_admin_review(update.message, context)
+
+
 async def _show_admin_review(target, context, *, use_edit: bool = False):
     editing = bool(context.user_data.get("admin_is_editing"))
     title = context.user_data["admin_title"]
@@ -1179,7 +1210,19 @@ async def receive_deadline(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["admin_final_time_slots"] = ordered_time_slots
     context.user_data["admin_pending_deadline"] = deadline
 
-    return await _ask_allowed_classes(update.message, context)
+    try:
+        return await _ask_allowed_classes(update.message, context)
+    except Exception as exc:
+        # The wizard must never die just because Telegram rejected the inline
+        # picker. Log the real error and offer the same step as plain text.
+        logger.exception("Could not show inline class picker: %s", exc)
+        await update.message.reply_text(
+            "*Class access* — reply with the classes allowed for this OT.\n"
+            f"Available: {class_summary(default_allowed_classes())}\n"
+            "Type class names separated by commas (e.g. `IB, Supervisor`), or `all`.",
+            parse_mode=ParseMode.MARKDOWN,
+        )
+        return ASK_CLASSES
 
 
 async def publish_reviewed_event(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1400,6 +1443,165 @@ async def cancel_event_confirm(update: Update, context: ContextTypes.DEFAULT_TYP
 
     except Exception as e:
         await query.edit_message_text(f"Failed to delete event: {e}")
+
+
+# ── /cleanup flow ────────────────────────────────────────────────────────────
+
+CLEANUP_DEFAULT_DAYS = 30
+
+
+def _old_closed_event_rows(days: int) -> list[dict]:
+    """Return closed OTs whose closure date is older than *days* days.
+
+    New closures use the recorded ``closed_at``. Older rows fall back to the
+    deadline (for scheduled closures) and finally to the creation date.
+    """
+    cutoff = timezone.now() - timedelta(days=days)
+    now = timezone.now()
+    rows = []
+    events = (
+        OTEvent.objects.filter(is_open=False)
+        .annotate(signup_total=Count("signups"))
+        .order_by("-created_at")
+    )
+    for event in events:
+        if event.closed_at:
+            basis, basis_label = event.closed_at, "closed"
+        elif event.deadline and event.deadline <= now:
+            basis, basis_label = event.deadline, "deadline"
+        else:
+            basis, basis_label = event.created_at, "created"
+        if basis < cutoff:
+            rows.append({
+                "id": event.id,
+                "title": event.title,
+                "signup_count": event.signup_total,
+                "basis": basis,
+                "basis_label": basis_label,
+            })
+    return rows
+
+
+@sync_to_async
+def _find_old_closed_events(days: int) -> list[dict]:
+    return _old_closed_event_rows(days)
+
+
+@sync_to_async
+def _delete_old_events(event_ids: list[int], days: int) -> tuple[int, int]:
+    """Delete closed OT events by ID. Returns (events_deleted, signups_deleted).
+
+    The age rule is rechecked at delete time: an event reopened or reclosed
+    after the preview must never be removed by a stale confirmation button.
+    """
+    from django.db import transaction
+    requested = set(event_ids)
+    eligible_ids = [row["id"] for row in _old_closed_event_rows(days) if row["id"] in requested]
+    with transaction.atomic():
+        events = OTEvent.objects.filter(pk__in=eligible_ids, is_open=False)
+        event_count = events.count()
+        signup_count = OTSignup.objects.filter(ot_event__in=events).count()
+        events.delete()
+    return event_count, signup_count
+
+
+@admin_only
+async def cleanup_old_events(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/cleanup [days] — preview and confirm deletion of old closed OTs."""
+    args = context.args or []
+    if len(args) > 1:
+        await update.message.reply_text("Usage: /cleanup [days] (e.g. /cleanup 30)")
+        return
+    try:
+        days = int(args[0]) if args else CLEANUP_DEFAULT_DAYS
+    except ValueError:
+        await update.message.reply_text("Usage: /cleanup [days] — days must be a whole number.")
+        return
+    if days < 1 or days > 3650:
+        await update.message.reply_text("Please choose a period between 1 and 3650 days.")
+        return
+
+    rows = await _find_old_closed_events(days)
+    if not rows:
+        await update.message.reply_text(
+            f"No closed OT events older than {days} days were found. Nothing to clean."
+        )
+        return
+
+    session = secrets.token_hex(4)
+    context.user_data["cleanup_session"] = session
+    context.user_data["cleanup_days"] = days
+    context.user_data["cleanup_event_ids"] = [row["id"] for row in rows]
+
+    total_signups = sum(row["signup_count"] for row in rows)
+    lines = [
+        f"*Cleanup preview — closed OTs older than {days} days*",
+        "",
+    ]
+    for row in rows[:15]:
+        date = timezone.localtime(row["basis"]).strftime("%d %b %Y")
+        lines.append(
+            f"• {_esc(row['title'])} — {row['signup_count']} signup(s) "
+            f"({row['basis_label']} {date})"
+        )
+    if len(rows) > 15:
+        lines.append(f"…and {len(rows) - 15} more event(s).")
+
+    lines += [
+        "",
+        f"Delete *{len(rows)}* OT event(s) and *{total_signups}* signup(s)?",
+        "This cannot be undone. Agents and Telegram group messages are kept.",
+    ]
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            f"✅ Delete {len(rows)} events / {total_signups} signups",
+            callback_data=f"cleanup_confirm:{session}",
+        )],
+        [InlineKeyboardButton("Cancel", callback_data=f"cleanup_cancel:{session}")],
+    ])
+    await update.message.reply_text(
+        "\n".join(lines), parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard
+    )
+
+
+async def cleanup_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle /cleanup confirmation. Admin-only and single-use per preview."""
+    query = update.callback_query
+    await _answer_query(query)
+    await _ensure_admins_loaded()
+    if not is_admin(query.from_user.id):
+        await _deny_callback(query)
+        return
+
+    try:
+        action, session = query.data.split(":", 1)
+    except ValueError:
+        await query.edit_message_text("Invalid cleanup request. Run /cleanup again.")
+        return
+
+    if context.user_data.get("cleanup_session") != session:
+        try:
+            await query.edit_message_text("This cleanup preview has expired. Run /cleanup again.")
+        except Exception:
+            pass
+        return
+
+    event_ids = context.user_data.pop("cleanup_event_ids", [])
+    days = context.user_data.pop("cleanup_days", CLEANUP_DEFAULT_DAYS)
+    context.user_data.pop("cleanup_session", None)
+
+    if action == "cleanup_cancel":
+        await query.edit_message_text("Cleanup cancelled. Nothing was deleted.")
+        return
+
+    if not event_ids:
+        await query.edit_message_text("Nothing left to delete. Run /cleanup again.")
+        return
+
+    event_count, signup_count = await _delete_old_events(event_ids, days)
+    await query.edit_message_text(
+        f"✅ Deleted {event_count} old OT event(s) and {signup_count} signup(s)."
+    )
 
 
 # ── /closesignup flow ────────────────────────────────────────────────────────
@@ -2273,6 +2475,7 @@ def build_admin_conversation() -> ConversationHandler:
             ASK_CLASSES: [
                 CallbackQueryHandler(toggle_admin_class, pattern=r"^class_toggle:"),
                 CallbackQueryHandler(classes_done, pattern=r"^classes_done$"),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_classes_text),
             ],
             ASK_REVIEW: [
                 CallbackQueryHandler(review_publish_callback, pattern=r"^review_publish$"),

@@ -223,6 +223,7 @@ def ot_close_view(request, pk):
         return redirect("dashboard")
 
     event.is_open = False
+    event.closed_at = timezone.now()
     event.save()
 
     # Compile signup list

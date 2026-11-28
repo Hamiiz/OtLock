@@ -13,16 +13,22 @@ from telegram.error import BadRequest
 
 from bot import bot_app
 from bot.handlers.admin_handlers import (
+    ASK_CLASSES,
     ASK_DAYS,
     _clear_admin_wizard,
     _close_signup_for_event,
     _ensure_deadline_sweep,
     approve_closure_callback,
     closure_approval_keyboard,
+    cleanup_callback,
+    cleanup_old_events,
     closure_remove_callback,
     mark_announcement_closed,
     publish_reviewed_event,
+    receive_classes_text,
     receive_deadline,
+    _delete_old_events,
+    _find_old_closed_events,
 )
 from bot.handlers.user_handlers import _create_signup, confirm_message, confirm_signup
 from bot.models import Agent, OTEvent, OTSignup
@@ -421,6 +427,37 @@ class OTRegressionTests(TestCase):
         )
         self.assertEqual(context.job_queue.jobs, [f"deadline_alert_{event.id}"])
 
+    def test_deadline_step_falls_back_to_text_class_selection(self):
+        message = SimpleNamespace(text="0", reply_text=AsyncMock())
+        update = SimpleNamespace(message=message)
+        context = SimpleNamespace(
+            user_data={
+                "admin_title": "Fallback OT",
+                "admin_selected_days": ["Monday"],
+                "admin_time_slots": {"Monday": [2.0]},
+                "admin_max_agents": None,
+                "admin_is_editing": False,
+                "admin_allowed_classes": ["DIALER", "IB", "TOPLIST", "SUPERVISOR"],
+            }
+        )
+
+        with patch(
+            "bot.handlers.admin_handlers._ask_allowed_classes",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("telegram rejected inline picker"),
+        ), patch("bot.handlers.admin_handlers.logger.exception"):
+            result = async_to_sync(receive_deadline)(update, context)
+
+        self.assertEqual(result, ASK_CLASSES)
+        self.assertIn("reply with the classes", message.reply_text.await_args.args[0])
+
+        class_message = SimpleNamespace(text="IB, Supervisor", reply_text=AsyncMock())
+        result = async_to_sync(receive_classes_text)(
+            SimpleNamespace(message=class_message), context
+        )
+        self.assertEqual(context.user_data["admin_final_allowed_classes"], ["IB", "SUPERVISOR"])
+        self.assertIn("*Review New OT*", class_message.reply_text.await_args.args[0])
+
     def test_receive_deadline_does_not_publish_without_days_and_slots(self):
         message = SimpleNamespace(text="0.05", reply_text=AsyncMock())
         result = async_to_sync(receive_deadline)(
@@ -520,6 +557,95 @@ class OTRegressionTests(TestCase):
         self.assertEqual(kwargs["message_id"], 123)
         self.assertTrue(all(not row for row in kwargs["reply_markup"].inline_keyboard))
         self.assertIn("CLOSED", kwargs["text"])
+
+    def test_cleanup_finds_only_old_closed_events(self):
+        old = self._make_event("Old OT")
+        old.is_open = False
+        old.closed_at = timezone.now() - timedelta(days=40)
+        old.save()
+        OTSignup.objects.create(
+            agent=self.agent, ot_event=old, day="Monday", hours=2.0, class_type="IB"
+        )
+
+        recent = self._make_event("Recent OT")
+        recent.is_open = False
+        recent.closed_at = timezone.now() - timedelta(days=2)
+        recent.save()
+
+        open_event = self._make_event("Still Open OT")
+
+        rows = async_to_sync(_find_old_closed_events)(30)
+
+        self.assertEqual([row["id"] for row in rows], [old.id])
+        self.assertEqual(rows[0]["signup_count"], 1)
+        self.assertEqual(rows[0]["basis_label"], "closed")
+
+    def test_cleanup_preview_and_confirmation_delete_only_old_closed_data(self):
+        old = self._make_event("Cleanup Old OT")
+        old.is_open = False
+        old.closed_at = timezone.now() - timedelta(days=60)
+        old.save()
+        OTSignup.objects.create(
+            agent=self.agent, ot_event=old, day="Monday", hours=2.0, class_type="IB"
+        )
+
+        keep = self._make_event("Cleanup Keep OT")
+        keep.is_open = False
+        keep.closed_at = timezone.now() - timedelta(days=1)
+        keep.save()
+
+        open_event = self._make_event("Cleanup Open OT")
+
+        message = SimpleNamespace(reply_text=AsyncMock())
+        update = SimpleNamespace(
+            message=message,
+            effective_user=SimpleNamespace(id=9999),
+        )
+        context = SimpleNamespace(user_data={}, args=["30"])
+
+        with override_settings(ADMIN_IDS=[9999]):
+            async_to_sync(cleanup_old_events)(update, context)
+
+        markup = message.reply_text.await_args.kwargs["reply_markup"]
+        callbacks = [btn.callback_data for row in markup.inline_keyboard for btn in row]
+        confirm_data = next(cb for cb in callbacks if cb.startswith("cleanup_confirm:"))
+        self.assertIn(
+            "Delete *1* OT event(s) and *1* signup(s)",
+            message.reply_text.await_args.args[0],
+        )
+
+        query = AsyncMock()
+        query.data = confirm_data
+        query.from_user = SimpleNamespace(id=9999)
+        query.edit_message_text = AsyncMock()
+
+        with override_settings(ADMIN_IDS=[9999]):
+            async_to_sync(cleanup_callback)(Update(update_id=4, callback_query=query), context)
+
+        self.assertFalse(OTEvent.objects.filter(pk=old.id).exists())
+        self.assertTrue(OTEvent.objects.filter(pk=keep.id).exists())
+        self.assertTrue(OTEvent.objects.filter(pk=open_event.id).exists())
+        self.assertEqual(OTSignup.objects.count(), 0)
+
+        # A second tap on the same stale button must not delete anything else.
+        with override_settings(ADMIN_IDS=[9999]):
+            async_to_sync(cleanup_callback)(Update(update_id=5, callback_query=query), context)
+        self.assertIn("expired", query.edit_message_text.await_args.args[0])
+
+    def test_cleanup_delete_rechecks_event_is_closed(self):
+        old = self._make_event("Recheck Old")
+        old.is_open = False
+        old.closed_at = timezone.now() - timedelta(days=90)
+        old.save()
+
+        reopened = self._make_event("Recheck Reopened")
+        reopened.save()
+
+        events, signups = async_to_sync(_delete_old_events)([old.id, reopened.id], 30)
+
+        self.assertEqual((events, signups), (1, 0))
+        self.assertFalse(OTEvent.objects.filter(pk=old.id).exists())
+        self.assertTrue(OTEvent.objects.filter(pk=reopened.id).exists())
 
 
 class BotStabilityTests(TestCase):

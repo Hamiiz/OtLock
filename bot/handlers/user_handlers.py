@@ -1495,6 +1495,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "  /disableday — close selected days",
                 "  /remove — remove an agent's signup",
                 "  /cancelot — delete an OT event and all its signups",
+                "  /cleanup [days] — delete old closed OTs after confirmation",
                 "  /addadmin /removeadmin /listadmins — manage admins",
             ]
     except Exception:
