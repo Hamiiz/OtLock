@@ -82,18 +82,21 @@ uvicorn tgbot.asgi:application --reload --port 8000
 |---|---|
 | `/start` | Begin the OT signup flow. Supports multi-day & multi-slot toggles. |
 | `/myot` | View a clear list of what days and hours you have currently confirmed. |
-| `/cancelot` | Exit out of an active wizard state. |
+| `/cancel` | Leave the signup wizard without saving. |
+| `/help` | Show role-aware help. |
 
 ### Administrator Commands (Private DM Only)
 | Command | Description |
 |---|---|
 | `/newot` | Wizard to create and announce a new multi-day OT event. |
 | `/editot` | Interactive wizard that modifies the active OT (adds/removes days and shifts) and securely updates the original announcement without spamming the group. |
-| `/status` | Instantly views the compiled table of signups at that exact moment. |
-| `/remove` | Offers inline buttons to force-remove specific agent signups from the pool.  |
-| `/closesignup` | Closes the active OT, locks out future signups, and publishes the final compiled Markdown table to the group chat. |
-| `/summary` | Export an interactive day-by-day summary of participants. |
-| `/export` | Generates and sends a downloadable CSV file of all signup data. |
+| `/status` | View the compiled signup table for a selected OT. |
+| `/remove` | Force-remove specific agent signups and notify the affected agent. |
+| `/closesignup` | Close a selected OT, disable its Sign Up button, and DM admins the editable final list. Admins can remove people inline, then publish the final list once; the CSV is generated and sent only after that confirmation. |
+| `/disableday` | Close selected days of an OT and refresh the group announcement. |
+| `/summary` | Day-by-day summary for a selected OT. |
+| `/export` | CSV export for a selected OT. |
+| `/cancelot` | Delete an OT event and all its signups (admin only). |
 | `/listadmins` | View the currently registered group of dynamic bot administrators. |
 | `/addadmin` / `/removeadmin`  | Add or remove admin privileges dynamically. |
 

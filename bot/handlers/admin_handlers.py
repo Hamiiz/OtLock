@@ -34,7 +34,7 @@ from telegram.ext import (
     filters,
 )
 from telegram.constants import ParseMode
-from telegram.error import TimedOut, NetworkError
+from telegram.error import TimedOut, NetworkError, BadRequest
 
 from django.conf import settings
 from django.core.cache import cache
@@ -53,7 +53,9 @@ from bot.utils import (
     select_event_keyboard,
     announcement_keyboard,
     split_text_for_telegram_messages,
+    resolve_bot_username,
     _esc,
+    is_message_not_modified,
 )
 
 # ── Conversation states ──────────────────────────────────────────────────────
@@ -63,12 +65,64 @@ ASK_SLOTS = 2
 ASK_SLOT_CUSTOM = 3
 ASK_MAX = 4
 ASK_DEADLINE = 5
+ASK_REVIEW = 6
 
 _DAY_INDEX = {d: i for i, d in enumerate(ALL_DAYS)}
 
 
 def _sorted_days(days):
     return sorted(days, key=lambda d: _DAY_INDEX.get(d, 99))
+
+
+def _schedule_is_valid(days, time_slots) -> bool:
+    """A publishable OT needs at least one day and slots for every chosen day."""
+    if not days or not time_slots:
+        return False
+    return all(time_slots.get(day) for day in days)
+
+
+def _wizard_has_valid_schedule(context) -> bool:
+    return _schedule_is_valid(
+        context.user_data.get("admin_selected_days"),
+        context.user_data.get("admin_time_slots"),
+    )
+
+
+async def _restart_day_selection(target, context):
+    """Recover from stale/incomplete wizard state instead of publishing a broken OT."""
+    context.user_data["admin_available_days"] = list(ALL_DAYS)
+    context.user_data["admin_selected_days"] = []
+    context.user_data["admin_time_slots"] = {}
+    context.user_data["admin_pending_days"] = []
+    context.user_data.pop("admin_current_slot_day", None)
+    context.user_data.pop("admin_final_days", None)
+    context.user_data.pop("admin_final_time_slots", None)
+    text = (
+        "Let's set up the schedule again.\n"
+        "Select the days for this OT event, then press Done."
+    )
+    markup = days_keyboard([], list(ALL_DAYS))
+    if hasattr(target, "edit_message_text"):
+        await target.edit_message_text(text, reply_markup=markup)
+    else:
+        await target.reply_text(text, reply_markup=markup)
+    return ASK_DAYS
+
+
+def _deadline_label(deadline) -> str:
+    if not deadline:
+        return "none"
+    return timezone.localtime(deadline).strftime("%d %b %Y %H:%M") + " EAT"
+
+
+def _review_keyboard() -> InlineKeyboardMarkup:
+    """Final confirmation before publishing/editing an event."""
+    return InlineKeyboardMarkup(
+        [[
+            InlineKeyboardButton("✅ Publish", callback_data="review_publish"),
+            InlineKeyboardButton("✏️ Edit again", callback_data="review_edit"),
+        ]]
+    )
 
 
 async def _tg_call(coro_factory, retries: int = 3, delay_seconds: float = 0.8):
@@ -111,15 +165,61 @@ def is_admin(user_id: int) -> bool:
     return user_id in settings.ADMIN_IDS or user_id in _dynamic_admins
 
 
+async def _answer_query(query, text=None, show_alert=False) -> None:
+    """Acknowledge a callback exactly once, tolerating duplicate taps."""
+    try:
+        await query.answer(text, show_alert=show_alert)
+    except BadRequest as exc:
+        if "query was already answered" not in str(exc).lower():
+            raise
+
+
+async def _deny_callback(query) -> None:
+    """Acknowledge and visibly reject an unauthorised callback."""
+    await _answer_query(query, "Not authorised.", show_alert=True)
+    try:
+        await query.edit_message_text("Not authorised.")
+    except Exception:
+        pass
+
+
+_ADMIN_WIZARD_KEYS = (
+    "admin_edit_event_id",
+    "admin_title",
+    "admin_selected_days",
+    "admin_time_slots",
+    "admin_max_agents",
+    "admin_existing_deadline",
+    "admin_is_editing",
+    "admin_available_days",
+    "admin_pending_days",
+    "admin_current_slot_day",
+    "admin_final_days",
+    "admin_final_time_slots",
+    "admin_pending_deadline",
+    "admin_disableday_pending",
+)
+
+
+def _clear_admin_wizard(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Reset admin wizard state without clearing the agent's signup state."""
+    for key in _ADMIN_WIZARD_KEYS:
+        context.user_data.pop(key, None)
+
+
 def admin_only(func):
-    """Decorator that silently ignores non-admin users."""
+    """Decorator that rejects non-admin users without assuming a message update."""
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _ensure_admins_loaded()
-        uid = update.effective_user.id
-        if not is_admin(uid):
-            await update.message.reply_text("You are not authorised to use this command.")
-            return ConversationHandler.END
-        return await func(update, context)
+        uid = update.effective_user.id if update.effective_user else None
+        if uid is not None and is_admin(uid):
+            return await func(update, context)
+
+        if update.callback_query:
+            await _deny_callback(update.callback_query)
+        if update.effective_message:
+            await update.effective_message.reply_text("You are not authorised to use this command.")
+        return ConversationHandler.END
     return wrapper
 
 
@@ -178,6 +278,30 @@ def _get_signups(event):
         .select_related("agent")
         .order_by("day", "confirmed_at")
     )
+
+
+@sync_to_async
+def _delete_closure_signup(event_id: int, signup_id: int) -> bool:
+    """Remove one signup from the final list; scoped to the correct event."""
+    deleted, _ = OTSignup.objects.filter(pk=signup_id, ot_event_id=event_id).delete()
+    return deleted > 0
+
+
+@sync_to_async
+def _get_closure_signup_details(event_id: int, signup_id: int):
+    """Return the data needed to notify an agent about a closure-list removal."""
+    try:
+        signup = OTSignup.objects.select_related("agent", "ot_event").get(
+            pk=signup_id, ot_event_id=event_id
+        )
+    except OTSignup.DoesNotExist:
+        return None
+    return {
+        "day": signup.day,
+        "agent_name": signup.agent.agent_name,
+        "telegram_id": signup.agent.telegram_id,
+        "event_title": signup.ot_event.title,
+    }
 
 
 @sync_to_async
@@ -245,46 +369,132 @@ def _close_event_if_still_open(event_id: int) -> bool:
     return updated > 0
 
 
-async def _post_closure_announcements_to_group(bot, event) -> None:
-    """Edit original announcement (if possible) and send separate OT CLOSED notice."""
-    from bot.utils import format_signup_list
+def closure_approval_keyboard(event_id: int) -> InlineKeyboardMarkup:
+    """Admin-review keyboard attached to the final list DM."""
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("✏️ Edit list", callback_data=f"closure_edit:{event_id}"),
+            InlineKeyboardButton(
+                "📢 Post final list",
+                callback_data=f"approve_closure:{event_id}",
+            ),
+        ],
+        [InlineKeyboardButton("Dismiss", callback_data=f"skip_closure:{event_id}")],
+    ])
 
+
+def closure_edit_keyboard(event_id: int, signups) -> InlineKeyboardMarkup:
+    """One remove button per signup, plus review/publish actions."""
+    buttons = []
+    for signup in signups:
+        agent_name = signup.agent.agent_name
+        label = f"🗑 {signup.day} — {agent_name} ({_hours_label(signup.day, float(signup.hours))})"
+        buttons.append([
+            InlineKeyboardButton(
+                label[:60],
+                callback_data=f"closure_remove:{event_id}:{signup.id}",
+            )
+        ])
+    buttons.append([
+        InlineKeyboardButton("✅ Done editing", callback_data=f"closure_done:{event_id}"),
+        InlineKeyboardButton(
+            "📢 Post final list",
+            callback_data=f"approve_closure:{event_id}",
+        ),
+    ])
+    return InlineKeyboardMarkup(buttons)
+
+
+def _closure_review_text(event, signups, *, editing: bool) -> str:
+    header = "✏️ *Edit Final Signup List*" if editing else "🔒 *Final Signup List — Review*"
+    footer = (
+        "Tap a signup to remove it, then press Done editing or Post final list.\n"
+        "The CSV is generated only after you confirm."
+        if editing
+        else "Edit the list if needed, then publish it to the group. The CSV is generated after confirmation."
+    )
+    return (
+        f"{header}\n\n"
+        f"*{_esc(event.title)}*\n\n"
+        f"{format_signup_list(event, signups)}\n\n"
+        f"_{footer}_"
+    )
+
+
+async def _show_closure_review(query, event_id: int, *, editing: bool) -> None:
+    event = await _get_event(event_id)
+    if not event:
+        await query.edit_message_text("This OT event no longer exists.")
+        return
     signups = await _get_signups(event)
-    signup_text = format_signup_list(event, signups)
-    closed_text = signup_text + "\n\n_Signups are now CLOSED._"
-    final_notice = "📢 *OT CLOSED*\n\n" + closed_text
+    markup = (
+        closure_edit_keyboard(event_id, signups)
+        if editing
+        else closure_approval_keyboard(event_id)
+    )
     try:
-        if event.announcement_message_id and event.group_chat_id:
-            try:
-                await _tg_call(
-                    lambda: bot.edit_message_text(
-                        chat_id=event.group_chat_id,
-                        message_id=event.announcement_message_id,
-                        text=closed_text,
-                        parse_mode=ParseMode.MARKDOWN,
-                    )
-                )
-            except Exception:
-                pass
+        await query.edit_message_text(
+            _closure_review_text(event, signups, editing=editing),
+            parse_mode=ParseMode.MARKDOWN,
+            reply_markup=markup,
+        )
+    except Exception as exc:
+        if not is_message_not_modified(exc):
+            raise
+
+
+async def mark_announcement_closed(bot, event) -> None:
+    """Disable the original announcement's Sign Up button and mark it closed.
+
+    Even in review-first mode, agents must not keep tapping a live signup link
+    after the event has closed.
+    """
+    if not (event.announcement_message_id and event.group_chat_id):
+        return
+    signups = await _get_signups(event)
+    closed_text = (
+        format_signup_list(event, signups)
+        + "\n\n_Signups are now CLOSED. Final list is with the admins for review._"
+    )
+    try:
         await _tg_call(
-            lambda: bot.send_message(
-                chat_id=settings.GROUP_CHAT_ID,
-                text=final_notice,
+            lambda: bot.edit_message_text(
+                chat_id=event.group_chat_id,
+                message_id=event.announcement_message_id,
+                text=closed_text,
                 parse_mode=ParseMode.MARKDOWN,
+                reply_markup=InlineKeyboardMarkup([]),
             )
         )
     except Exception as exc:
-        logger.error(f"Failed to post closure to group for event {event.id}: {exc}")
+        if not is_message_not_modified(exc):
+            logger.warning("Could not mark announcement closed for event %s: %s", event.id, exc)
+
+
+async def post_final_list_to_group(bot, event) -> None:
+    """Publish the reviewed final list to the announcement group (once)."""
+    signups = await _get_signups(event)
+    final_notice = (
+        "📢 *OT CLOSED — Final Signup List*\n\n"
+        + format_signup_list(event, signups)
+    )
+    await _tg_call(
+        lambda: bot.send_message(
+            chat_id=settings.GROUP_CHAT_ID,
+            text=final_notice,
+            parse_mode=ParseMode.MARKDOWN,
+        )
+    )
 
 
 async def begin_ot_closure_with_admin_approval(bot, event_id: int, reason: str) -> None:
     """
-    Close signups for this OT, then DM all admins with the final list + CSV.
-    Admins review and post to the group manually.
+    Close signups for this OT, then DM all admins with an editable final list.
+    The CSV is generated only after an admin confirms the final list.
     reason: 'deadline' | 'capacity'
     Idempotent per (reason, event_id) via cache.
     """
-    from bot.utils import format_signup_list, generate_csv
+    from bot.utils import format_signup_list
 
     ck = _closure_prompt_cache_key(reason, event_id)
     if not cache.add(ck, reason, timeout=86400 * 30):
@@ -300,10 +510,12 @@ async def begin_ot_closure_with_admin_approval(bot, event_id: int, reason: str) 
         cache.delete(ck)
         return
 
+    # Disable the group's Sign Up button immediately; posting the final list
+    # itself stays an explicit admin action (review-first).
+    await mark_announcement_closed(bot, event)
+
     signups = await _get_signups(event)
     signup_text = format_signup_list(event, signups)
-    csv_bytes = generate_csv(event, signups)
-    csv_filename = f"ot_{event.id}_{event.title.replace(' ', '_')[:30]}.csv"
 
     if reason == "deadline":
         title_line = "⏰ *Signup deadline reached*"
@@ -314,7 +526,7 @@ async def begin_ot_closure_with_admin_approval(bot, event_id: int, reason: str) 
         f"{title_line}\n\n"
         f"*{_esc(event.title)}* — signups are now *closed*.\n\n"
         f"{signup_text}\n\n"
-        "_Review the list above and the attached CSV, then post to the group manually when ready._"
+        "_Review the list above. Edit it if needed, then publish to the group. The CSV is generated after confirmation._"
     )
 
     await _ensure_admins_loaded()
@@ -322,62 +534,221 @@ async def begin_ot_closure_with_admin_approval(bot, event_id: int, reason: str) 
 
     for admin_id in all_admin_ids:
         try:
-            for part in split_text_for_telegram_messages(admin_msg):
-                async def _send_prompt(aid=admin_id, text=part):
+            parts = split_text_for_telegram_messages(admin_msg)
+            for idx, part in enumerate(parts):
+                markup = closure_approval_keyboard(event_id) if idx == len(parts) - 1 else None
+                async def _send_prompt(aid=admin_id, text=part, reply_markup=markup):
                     return await bot.send_message(
                         chat_id=aid,
                         text=text,
                         parse_mode=ParseMode.MARKDOWN,
+                        reply_markup=reply_markup,
                     )
                 await _tg_call(_send_prompt)
 
-            async def _send_csv(aid=admin_id):
-                return await bot.send_document(
-                    chat_id=aid,
-                    document=BytesIO(csv_bytes),
-                    filename=csv_filename,
-                    caption=f"📊 Export — *{_esc(event.title)}*",
-                    parse_mode=ParseMode.MARKDOWN,
-                )
-            await _tg_call(_send_csv)
         except Exception as exc:
             logger.warning(f"Could not DM admin {admin_id} final list: {exc}")
 
     logger.info(f"OT {event_id} closed ({reason}); final list sent to admins.")
 
 
-async def approve_closure_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Legacy handler — the 'Post to group' button is no longer used.
-    The final list is now always sent directly to admins for manual posting."""
+async def closure_edit_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Show the editable final list with one remove button per signup."""
     query = update.callback_query
-    await query.answer()
+    await _answer_query(query)
+    await _ensure_admins_loaded()
     if not is_admin(query.from_user.id):
-        await query.answer("Not authorised.", show_alert=True)
+        await _deny_callback(query)
         return
+
+    try:
+        event_id = int(query.data.split(":", 1)[1])
+    except (IndexError, ValueError):
+        await query.edit_message_text("Invalid closure request.")
+        return
+    await _show_closure_review(query, event_id, editing=True)
+
+
+async def closure_remove_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Remove one person from the final list and refresh the editable review."""
+    query = update.callback_query
+    await _answer_query(query)
+    await _ensure_admins_loaded()
+    if not is_admin(query.from_user.id):
+        await _deny_callback(query)
+        return
+
+    try:
+        _, event_id_text, signup_id_text = query.data.split(":")
+        event_id = int(event_id_text)
+        signup_id = int(signup_id_text)
+    except (ValueError, TypeError):
+        await query.edit_message_text("Invalid removal request.")
+        return
+
+    details = await _get_closure_signup_details(event_id, signup_id)
+    if not details or not await _delete_closure_signup(event_id, signup_id):
+        await _show_closure_review(query, event_id, editing=True)
+        return
+
+    try:
+        await context.bot.send_message(
+            chat_id=details["telegram_id"],
+            text=(
+                f"An admin removed your *{details['day']}* signup for "
+                f"*{_esc(details['event_title'])}* while reviewing the final list.\n"
+                "Use /myot to see your remaining signups."
+            ),
+            parse_mode=ParseMode.MARKDOWN,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Could not notify agent %s about closure removal: %s",
+            details["telegram_id"],
+            exc,
+        )
+
+    await _show_closure_review(query, event_id, editing=True)
+
+
+async def closure_done_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Leave edit mode and return to the review/publish prompt."""
+    query = update.callback_query
+    await _answer_query(query)
+    await _ensure_admins_loaded()
+    if not is_admin(query.from_user.id):
+        await _deny_callback(query)
+        return
+
+    try:
+        event_id = int(query.data.split(":", 1)[1])
+    except (IndexError, ValueError):
+        await query.edit_message_text("Invalid closure request.")
+        return
+    await _show_closure_review(query, event_id, editing=False)
+
+
+async def approve_closure_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin-approved, once-only publish of the final list to the group."""
+    from bot.utils import generate_csv
+
+    query = update.callback_query
+    await _answer_query(query)
+    await _ensure_admins_loaded()
+    if not is_admin(query.from_user.id):
+        await _deny_callback(query)
+        return
+
+    try:
+        event_id = int(query.data.split(":", 1)[1])
+    except (IndexError, ValueError):
+        await query.edit_message_text("Invalid closure request.")
+        return
+
+    event = await _get_event(event_id)
+    if not event:
+        await query.edit_message_text("This OT event no longer exists.")
+        return
+
+    ck = _group_posted_cache_key(event_id)
+    if not cache.add(ck, True, timeout=86400 * 30):
+        await query.edit_message_text("The final list has already been posted to the group.")
+        return
+
+    # The CSV is generated here, after the admin has approved the edited list.
+    try:
+        signups = await _get_signups(event)
+        csv_bytes = generate_csv(event, signups)
+        csv_filename = f"ot_{event.id}_{event.title.replace(' ', '_')[:30]}.csv"
+    except Exception as exc:
+        cache.delete(ck)
+        logger.error("Could not generate closure CSV for event %s: %s", event_id, exc)
+        await query.edit_message_text("Could not generate the CSV. Please try again.")
+        return
+
+    try:
+        await post_final_list_to_group(context.bot, event)
+    except Exception as exc:
+        cache.delete(ck)
+        logger.error("Failed to publish final list for event %s: %s", event_id, exc)
+        await query.edit_message_text("Could not post to the group. Please try again.")
+        return
+
+    all_admin_ids = set(list(settings.ADMIN_IDS) + list(_dynamic_admins))
+    for admin_id in all_admin_ids:
+        try:
+            async def _send_export(aid=admin_id):
+                return await context.bot.send_document(
+                    chat_id=aid,
+                    document=BytesIO(csv_bytes),
+                    filename=csv_filename,
+                    caption=f"📊 Final list CSV — *{_esc(event.title)}*",
+                    parse_mode=ParseMode.MARKDOWN,
+                )
+            await _tg_call(_send_export)
+        except Exception as exc:
+            logger.warning("Could not DM closure CSV to admin %s: %s", admin_id, exc)
+
     await query.edit_message_text(
-        "ℹ️ This button is no longer active.\n\n"
-        "The final signup list and CSV have already been sent to all admins. "
-        "Please post to the group manually when ready.",
+        f"✅ Final list for *{_esc(event.title)}* posted to the group. "
+        "The CSV has been sent to all admins.",
         parse_mode=ParseMode.MARKDOWN,
     )
 
 
 async def skip_closure_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Legacy handler — the 'Skip' button is no longer used."""
+    """Admin dismissed the publish button; the DM is kept for reference."""
     query = update.callback_query
-    await query.answer()
+    await _answer_query(query)
+    await _ensure_admins_loaded()
     if not is_admin(query.from_user.id):
-        await query.answer("Not authorised.", show_alert=True)
+        await _deny_callback(query)
         return
     await query.edit_message_text(
-        "ℹ️ This button is no longer active.\n\n"
-        "The final signup list and CSV have been sent to all admins. Post to the group manually when ready.",
-        parse_mode=ParseMode.MARKDOWN,
+        "Dismissed. The final list is still available here; "
+        "post to the group manually when ready."
     )
 
 
-async def scan_overdue_deadlines_on_startup(application) -> None:
-    """If the bot was down when a deadline passed, notify admins once per event."""
+def _job_queue_from(source):
+    """Accept either an Application (post_init) or a Job context (sweep job)."""
+    job_queue = getattr(source, "job_queue", None)
+    if job_queue is None:
+        application = getattr(source, "application", None)
+        job_queue = getattr(application, "job_queue", None)
+    return job_queue
+
+
+def _ensure_deadline_sweep(source) -> None:
+    """Register the periodic deadline sweep once, for polling and webhook alike."""
+    job_queue = _job_queue_from(source)
+    if job_queue is None:
+        return
+    if any(getattr(job, "name", None) == "overdue_deadline_sweep" for job in job_queue.jobs()):
+        return
+    job_queue.run_repeating(
+        scan_overdue_deadlines_on_startup,
+        interval=300,
+        first=30,
+        name="overdue_deadline_sweep",
+    )
+
+
+async def scan_overdue_deadlines_on_startup(source) -> None:
+    """Close overdue OTs and keep the deadline sweep alive.
+
+    ``source`` is an Application on startup and a PTB job context on each
+    recurring run; both expose ``bot`` and ``job_queue``.
+    """
+    _ensure_deadline_sweep(source)
+    bot = getattr(source, "bot", None)
+    if bot is None:
+        application = getattr(source, "application", None)
+        bot = getattr(application, "bot", None)
+    if bot is None:
+        return
+
+    await _ensure_admins_loaded()
     now = timezone.now()
 
     @sync_to_async
@@ -393,7 +764,7 @@ async def scan_overdue_deadlines_on_startup(application) -> None:
     try:
         ids = await _overdue_ids()
         for eid in ids:
-            await begin_ot_closure_with_admin_approval(application.bot, eid, "deadline")
+            await begin_ot_closure_with_admin_approval(bot, eid, "deadline")
     except Exception as e:
         logger.error(f"Overdue deadline scan failed: {e}")
 
@@ -423,7 +794,7 @@ ASK_EDIT_SELECT = 20
 
 async def edit_select_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    await _answer_query(query)
     try:
         eid = int(query.data.split(":")[1])
         event = await _get_event(eid)
@@ -437,15 +808,16 @@ async def edit_select_callback(update: Update, context: ContextTypes.DEFAULT_TYP
 
 
 async def _init_edit_flow(update: Update, context: ContextTypes.DEFAULT_TYPE, event):
-    context.user_data.clear()
-    context.user_data["edit_event_id"] = event.id
-    context.user_data["title"] = event.title
-    context.user_data["selected_days"] = _sorted_days(list(event.days))
-    context.user_data["time_slots"] = event.time_slots.copy()
-    context.user_data["max_agents"] = event.max_agents
-    context.user_data["is_editing"] = True
+    _clear_admin_wizard(context)
+    context.user_data["admin_edit_event_id"] = event.id
+    context.user_data["admin_title"] = event.title
+    context.user_data["admin_selected_days"] = _sorted_days(list(event.days))
+    context.user_data["admin_time_slots"] = event.time_slots.copy()
+    context.user_data["admin_max_agents"] = event.max_agents
+    context.user_data["admin_existing_deadline"] = event.deadline
+    context.user_data["admin_is_editing"] = True
 
-    msg = f"Editing OT: *{_esc(event.title)}*\n\nEnter the new title (or send /skip to keep current):"
+    msg = f"Editing OT: *{_esc(event.title)}*\n\nEnter the new title (or type `skip` to keep current):"
     if update.callback_query:
         await update.callback_query.edit_message_text(msg, parse_mode=ParseMode.MARKDOWN)
     else:
@@ -458,8 +830,8 @@ async def newot_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Step 1: Admin triggers /newot.
     Multiple OT events are allowed; we just start a fresh definition flow.
     """
-    context.user_data.clear()
-    context.user_data["is_editing"] = False
+    _clear_admin_wizard(context)
+    context.user_data["admin_is_editing"] = False
     await update.message.reply_text(
         "Creating a new OT event.\n\nPlease enter the *title* for this OT (e.g. 'Monday Night Shift'):",
         parse_mode=ParseMode.MARKDOWN,
@@ -471,22 +843,29 @@ async def newot_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def receive_title(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    title = update.message.text.strip()
+    text = update.message.text.strip()
+    if text.lower() in ("skip", "/skip"):
+        title = context.user_data.get("admin_title")
+        if not title:
+            await update.message.reply_text("There is no current title to keep. Please enter one.")
+            return ASK_TITLE
+    else:
+        title = text
     if not title:
         await update.message.reply_text("Please enter a valid title.")
         return ASK_TITLE
-    context.user_data["title"] = title
+    context.user_data["admin_title"] = title
 
     # Allow overlapping OT schedules across different shifts/groups.
     from bot.utils import ALL_DAYS
     available = list(ALL_DAYS)
-    context.user_data["available_days"] = available
+    context.user_data["admin_available_days"] = available
 
-    selected = context.user_data.get("selected_days")
+    selected = context.user_data.get("admin_selected_days")
     if selected is None:
         selected = []
-        context.user_data["selected_days"] = selected
-        context.user_data["time_slots"] = {}
+        context.user_data["admin_selected_days"] = selected
+        context.user_data["admin_time_slots"] = {}
 
     await update.message.reply_text(
         "Select the days for this OT event.\nTap a day to toggle it, then press Done.",
@@ -498,39 +877,43 @@ async def receive_title(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def toggle_day(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    await _answer_query(query)
     day = query.data.split(":", 1)[1]
-    selected = context.user_data["selected_days"]
+    selected = context.user_data["admin_selected_days"]
     if day in selected:
         selected.remove(day)
     else:
         selected.append(day)
-    available = context.user_data.get("available_days")
-    await _tg_call(lambda: query.edit_message_reply_markup(
-        reply_markup=days_keyboard(selected, available)
-    ))
+    available = context.user_data.get("admin_available_days")
+    try:
+        await _tg_call(lambda: query.edit_message_reply_markup(
+            reply_markup=days_keyboard(selected, available)
+        ))
+    except Exception as exc:
+        if not is_message_not_modified(exc):
+            raise
     return ASK_DAYS
 
 
 async def days_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
-    selected = context.user_data["selected_days"]
+    selected = context.user_data["admin_selected_days"]
     if not selected:
-        await query.answer("Please select at least one day!", show_alert=True)
+        await _answer_query(query, "Please select at least one day!", show_alert=True)
         return ASK_DAYS
+    await _answer_query(query)
 
     # Normalize to calendar order regardless of click order.
     selected = _sorted_days(list(selected))
-    context.user_data["selected_days"] = selected
+    context.user_data["admin_selected_days"] = selected
     # Store which days still need slot configuration
-    context.user_data["pending_days"] = list(selected)
+    context.user_data["admin_pending_days"] = list(selected)
     return await _ask_next_slot(query, context)
 
 
 async def _ask_next_slot(query_or_msg, context: ContextTypes.DEFAULT_TYPE):
     """Ask the admin to configure slots for the next pending day."""
-    pending = context.user_data.get("pending_days", [])
+    pending = context.user_data.get("admin_pending_days", [])
     if not pending:
         # All days configured – move to max agents step
         await query_or_msg.edit_message_text(
@@ -541,8 +924,8 @@ async def _ask_next_slot(query_or_msg, context: ContextTypes.DEFAULT_TYPE):
         return ASK_MAX
 
     day = pending[0]
-    context.user_data["current_slot_day"] = day
-    selected = context.user_data["time_slots"].setdefault(day, [])
+    context.user_data["admin_current_slot_day"] = day
+    selected = context.user_data["admin_time_slots"].setdefault(day, [])
     
     if day in WEEKEND_DAYS:
         kb = slot_keyboard_weekend(day, selected)
@@ -559,26 +942,30 @@ async def _ask_next_slot(query_or_msg, context: ContextTypes.DEFAULT_TYPE):
 
 async def toggle_slot(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    await _answer_query(query)
     _, day, value = query.data.split(":", 2)
     hours = float(value)
 
-    selected = context.user_data["time_slots"].setdefault(day, [])
+    selected = context.user_data["admin_time_slots"].setdefault(day, [])
     if hours in selected:
         selected.remove(hours)
     else:
         selected.append(hours)
 
     kb = slot_keyboard_weekend(day, selected) if day in WEEKEND_DAYS else slot_keyboard_weekday(day, selected)
-    await _tg_call(lambda: query.edit_message_reply_markup(reply_markup=kb))
+    try:
+        await _tg_call(lambda: query.edit_message_reply_markup(reply_markup=kb))
+    except Exception as exc:
+        if not is_message_not_modified(exc):
+            raise
     return ASK_SLOTS
 
 
 async def ask_custom_slot(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    await _answer_query(query)
     _, day = query.data.split(":", 1)
-    context.user_data["current_slot_day"] = day
+    context.user_data["admin_current_slot_day"] = day
     await query.edit_message_text(
         f"Enter custom hours for *{day}* (e.g. `6` or `3.5`):",
         parse_mode=ParseMode.MARKDOWN,
@@ -591,13 +978,13 @@ async def slot_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     _, day = query.data.split(":", 1)
     
-    selected = context.user_data["time_slots"].get(day, [])
+    selected = context.user_data["admin_time_slots"].get(day, [])
     if not selected:
-        await query.answer("Please select at least one time slot!", show_alert=True)
+        await _answer_query(query, "Please select at least one time slot!", show_alert=True)
         return ASK_SLOTS
         
-    await query.answer()
-    context.user_data["pending_days"].pop(0)
+    await _answer_query(query)
+    context.user_data["admin_pending_days"].pop(0)
     return await _ask_next_slot(query, context)
 
 
@@ -610,8 +997,8 @@ async def receive_custom_slot(update: Update, context: ContextTypes.DEFAULT_TYPE
         await update.message.reply_text("Please enter a valid positive number.")
         return ASK_SLOT_CUSTOM
 
-    day = context.user_data["current_slot_day"]
-    selected = context.user_data["time_slots"].setdefault(day, [])
+    day = context.user_data["admin_current_slot_day"]
+    selected = context.user_data["admin_time_slots"].setdefault(day, [])
     if hours not in selected:
         selected.append(hours)
 
@@ -625,6 +1012,9 @@ async def receive_custom_slot(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 async def receive_max_agents(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _wizard_has_valid_schedule(context):
+        return await _restart_day_selection(update.message, context)
+
     text = update.message.text.strip()
     try:
         max_agents = int(text)
@@ -635,7 +1025,7 @@ async def receive_max_agents(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await update.message.reply_text("Please enter a valid non-negative integer (0 = no limit).")
         return ASK_MAX
 
-    context.user_data["max_agents"] = max_agents
+    context.user_data["admin_max_agents"] = max_agents
     await update.message.reply_text(
         "Optional: How many *hours* until signup closes automatically?\n"
         "E.g. `24` for 1 day, `48` for 2 days.\n"
@@ -646,11 +1036,17 @@ async def receive_max_agents(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 async def receive_deadline(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Parses deadline input, creates and publishes the OT event."""
-    text = update.message.text.strip().lower()
-    deadline = None
+    """Parse the deadline and show a review screen before publishing."""
+    if not _wizard_has_valid_schedule(context):
+        return await _restart_day_selection(update.message, context)
 
-    if text not in ("0", "skip", "no"):
+    text = update.message.text.strip().lower()
+    editing = bool(context.user_data.get("admin_is_editing"))
+
+    if text in ("0", "skip", "no", "/skip"):
+        # Editing keeps the existing deadline unless a new one is given.
+        deadline = context.user_data.get("admin_existing_deadline") if editing else None
+    else:
         try:
             hours = float(text)
             if hours <= 0:
@@ -663,26 +1059,69 @@ async def receive_deadline(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return ASK_DEADLINE
 
-    title = context.user_data["title"]
-    days = _sorted_days(list(context.user_data["selected_days"]))
-    time_slots = context.user_data["time_slots"]
-    max_agents = context.user_data["max_agents"]
-    uid = update.effective_user.id
+    title = context.user_data["admin_title"]
+    days = _sorted_days(list(context.user_data["admin_selected_days"]))
+    time_slots = context.user_data["admin_time_slots"]
 
-    # Fill in any days that didn't get explicit slots
     for day in days:
         if day not in time_slots:
             time_slots[day] = [8.0] if day in WEEKEND_DAYS else [2.0, 4.0]
-
-    # Keep slot mapping ordered by weekday for stable announcement rendering.
     ordered_time_slots = {day: time_slots[day] for day in days if day in time_slots}
 
-    edit_event_id = context.user_data.get("edit_event_id")
+    context.user_data["admin_final_days"] = days
+    context.user_data["admin_final_time_slots"] = ordered_time_slots
+    context.user_data["admin_pending_deadline"] = deadline
+
+    slot_lines = [
+        f"  • {day}: " + " / ".join(f"{int(float(s))}h" for s in sorted(set(slots)))
+        for day, slots in ordered_time_slots.items()
+    ]
+    max_agents = context.user_data.get("admin_max_agents")
+    review_lines = [
+        f"*Review {'Edit' if editing else 'New OT'}*",
+        "",
+        f"*Title:* {_esc(title)}",
+        f"*Days:* {', '.join(days)}",
+        "*Slots:*",
+        *slot_lines,
+        f"*Max agents:* {max_agents if max_agents else 'Unlimited'}",
+        f"*Closes:* {_deadline_label(deadline)}",
+        "",
+        "Publish this to the announcement group?",
+    ]
+    await update.message.reply_text(
+        "\n".join(review_lines),
+        parse_mode=ParseMode.MARKDOWN,
+        reply_markup=_review_keyboard(),
+    )
+    return ASK_REVIEW
+
+
+async def publish_reviewed_event(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Create/update the event after admin review."""
+    title = context.user_data["admin_title"]
+    days = context.user_data["admin_final_days"]
+    ordered_time_slots = context.user_data["admin_final_time_slots"]
+    max_agents = context.user_data.get("admin_max_agents")
+    deadline = context.user_data.get("admin_pending_deadline")
+    uid = update.effective_user.id if update.effective_user else 0
+
+    query = update.callback_query
+    if query:
+        await query.edit_message_text("Publishing…")
+
+    if not _schedule_is_valid(
+        context.user_data.get("admin_final_days"),
+        context.user_data.get("admin_final_time_slots"),
+    ):
+        return await _restart_day_selection(query or update.message, context)
+
+    edit_event_id = context.user_data.get("admin_edit_event_id")
     if edit_event_id:
         event = await _update_event(edit_event_id, title, days, ordered_time_slots, max_agents, deadline)
         announcement = format_announcement(event)
-        keyboard = announcement_keyboard(settings.BOT_USERNAME, event.id)
-        if getattr(event, 'announcement_message_id', None):
+        keyboard = announcement_keyboard(await resolve_bot_username(context.bot), event.id)
+        if getattr(event, "announcement_message_id", None):
             try:
                 await _tg_call(lambda: context.bot.edit_message_text(
                     chat_id=settings.GROUP_CHAT_ID,
@@ -691,22 +1130,18 @@ async def receive_deadline(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     parse_mode=ParseMode.MARKDOWN,
                     reply_markup=keyboard,
                 ))
-            except Exception:
-                pass  # Message might be completely identical or deleted by an admin manually
-                
-        max_str = str(max_agents) if max_agents else "Unlimited"
-        deadline_str = f", closes in {text}h" if deadline else ""
-        await update.message.reply_text(
-            f"OT Event *{_esc(title)}* updated successfully!\n"
+            except Exception as exc:
+                if not is_message_not_modified(exc):
+                    logger.warning("Could not refresh announcement for event %s: %s", event.id, exc)
+        confirmation = (
+            f"✅ OT Event *{_esc(title)}* updated.\n"
             f"Days: {', '.join(days)}\n"
-            f"Max: {max_str}{deadline_str}",
-            parse_mode=ParseMode.MARKDOWN,
+            f"Closes: {_deadline_label(deadline)}"
         )
     else:
         event = await _create_event(title, uid, days, ordered_time_slots, max_agents, deadline)
         announcement = format_announcement(event)
-        keyboard = announcement_keyboard(settings.BOT_USERNAME, event.id)
-
+        keyboard = announcement_keyboard(await resolve_bot_username(context.bot), event.id)
         msg = await _tg_call(lambda: context.bot.send_message(
             chat_id=settings.GROUP_CHAT_ID,
             text=announcement,
@@ -714,35 +1149,75 @@ async def receive_deadline(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=keyboard,
         ))
         await _save_message_id(event, msg.message_id)
+        confirmation = (
+            f"✅ OT Event *{_esc(title)}* published!\n"
+            f"Days: {', '.join(days)}\n"
+            f"Closes: {_deadline_label(deadline)}\n\n"
+            "Use /closesignup to close manually, or it will auto-close at the deadline."
+        )
 
-        # Schedule a deadline alert job if a deadline was set
-        if deadline and context.job_queue:
+    if deadline and context.job_queue:
+        try:
             context.job_queue.run_once(
                 deadline_alert,
                 when=deadline,
                 data={"event_id": event.id},
                 name=f"deadline_alert_{event.id}",
             )
+        except Exception as exc:
+            # The event is already published; the recurring overdue sweep will
+            # still close it, so a scheduling failure must not abort the flow.
+            logger.warning("Could not schedule deadline job for event %s: %s", event.id, exc)
 
-        max_str = str(max_agents) if max_agents else "Unlimited"
-        deadline_str = f", closes in {text}h" if deadline else ""
-        await update.message.reply_text(
-            f"OT Event *{_esc(title)}* published!\n"
-            f"Days: {', '.join(days)}\n"
-            f"Max: {max_str}{deadline_str}\n\n"
-            f"Use /closesignup to close manually, or it will auto-close at the deadline.",
-            parse_mode=ParseMode.MARKDOWN,
-        )
-
-    context.user_data.clear()
+    _clear_admin_wizard(context)
+    try:
+        if query:
+            await query.edit_message_text(confirmation, parse_mode=ParseMode.MARKDOWN)
+        else:
+            await update.message.reply_text(confirmation, parse_mode=ParseMode.MARKDOWN)
+    except Exception as exc:
+        if not is_message_not_modified(exc):
+            logger.warning("Could not send publish confirmation: %s", exc)
+        try:
+            await context.bot.send_message(
+                chat_id=update.effective_chat.id,
+                text=confirmation,
+                parse_mode=ParseMode.MARKDOWN,
+            )
+        except Exception:
+            pass
     return ConversationHandler.END
+
+
+async def review_publish_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await _answer_query(query)
+    await _ensure_admins_loaded()
+    if not is_admin(query.from_user.id):
+        await _deny_callback(query)
+        return ConversationHandler.END
+    return await publish_reviewed_event(update, context)
+
+
+async def review_edit_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await _answer_query(query)
+    await _ensure_admins_loaded()
+    if not is_admin(query.from_user.id):
+        await _deny_callback(query)
+        return ConversationHandler.END
+    await query.edit_message_text(
+        "Enter the new title (or type `skip` to keep current):",
+        parse_mode=ParseMode.MARKDOWN,
+    )
+    return ASK_TITLE
 
 
 # ── Deadline alert job ────────────────────────────────────────────────────────
 
 
 async def deadline_alert(context) -> None:
-    """JobQueue: fires at deadline — close signups, DM admins list + CSV + post approval."""
+    """JobQueue: fires at deadline — close signups and DM admins an editable list."""
     job_data = context.job.data
     event_id = job_data["event_id"]
     try:
@@ -752,7 +1227,7 @@ async def deadline_alert(context) -> None:
 
 
 async def cancel_newot(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data.clear()
+    _clear_admin_wizard(context)
     await update.message.reply_text("OT creation cancelled.")
     return ConversationHandler.END
 
@@ -790,10 +1265,10 @@ async def cancel_event_start(update: Update, context: ContextTypes.DEFAULT_TYPE)
 async def cancel_event_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handles confirmation of OT event cancellation."""
     query = update.callback_query
-    await query.answer()
+    await _answer_query(query)
 
     if not is_admin(query.from_user.id):
-        await query.answer("Not authorised.", show_alert=True)
+        await _deny_callback(query)
         return
 
     if query.data == "cancelot_abort":
@@ -817,6 +1292,7 @@ async def cancel_event_confirm(update: Update, context: ContextTypes.DEFAULT_TYP
                     chat_id=ann_chat_id,
                     message_id=ann_msg_id,
                     text="CANCELLED\n\n(This OT event has been cancelled by an admin.)",
+                    reply_markup=InlineKeyboardMarkup([]),
                 )
             except Exception:
                 pass
@@ -855,9 +1331,9 @@ async def close_signup(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def close_signup_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Callback handler for selecting a specific event to close."""
     query = update.callback_query
-    await query.answer()
+    await _answer_query(query)
     if not is_admin(query.from_user.id):
-        await query.answer("Not authorised.", show_alert=True)
+        await _deny_callback(query)
         return
 
     try:
@@ -888,7 +1364,8 @@ async def _send_close_confirmation_prompt(target, event, use_edit: bool = False)
     )
     text = (
         f"Are you sure you want to close *{_esc(event.title)}* now?\n\n"
-        "The final signup list and CSV will be sent to all admins privately for review."
+        "The final signup list will be sent to all admins privately for review. "
+        "You can edit it before publishing."
     )
     if use_edit:
         await target.edit_message_text(
@@ -907,9 +1384,9 @@ async def _send_close_confirmation_prompt(target, event, use_edit: bool = False)
 async def close_signup_confirm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Final confirmation for closing an OT event."""
     query = update.callback_query
-    await query.answer()
+    await _answer_query(query)
     if not is_admin(query.from_user.id):
-        await query.answer("Not authorised.", show_alert=True)
+        await _deny_callback(query)
         return
 
     if query.data == "close_abort":
@@ -929,69 +1406,96 @@ async def close_signup_confirm_callback(update: Update, context: ContextTypes.DE
 
     await _close_signup_for_event(event, context)
     await query.edit_message_text(
-        f"✅ *{_esc(event.title)}* has been closed. The final list and CSV have been sent to all admins for review.",
+        f"✅ *{_esc(event.title)}* has been closed. The final list has been sent to all admins for review.",
         parse_mode=ParseMode.MARKDOWN,
     )
 
 
 async def _close_signup_for_event(event, context):
-    """Close one OT event and DM the final list + CSV to all admins for manual review."""
-    signups = await _get_signups(event)
+    """Close one OT event and DM the editable final list to all admins for review."""
     await _close_event(event)
+    await mark_announcement_closed(context.bot, event)
 
-    from bot.utils import generate_csv, format_signup_list, _esc
-    signup_text = format_signup_list(event, signups)
-    csv_bytes = generate_csv(event, signups)
-    csv_filename = f"ot_{event.id}_{event.title.replace(' ', '_')[:30]}.csv"
-
-    admin_msg = (
-        f"🔒 *OT CLOSED — Final Signup List*\n\n"
-        f"{signup_text}\n\n"
-        "_Review the list above and the attached CSV, then post to the group manually when ready._"
-    )
-
+    signup_text = _closure_review_text(event, await _get_signups(event), editing=False)
     await _ensure_admins_loaded()
     all_admin_ids = set(list(settings.ADMIN_IDS) + list(_dynamic_admins))
     for admin_id in all_admin_ids:
         try:
-            for part in split_text_for_telegram_messages(admin_msg):
-                async def _send_list(aid=admin_id, text=part):
+            parts = split_text_for_telegram_messages(signup_text)
+            for idx, part in enumerate(parts):
+                markup = closure_approval_keyboard(event.id) if idx == len(parts) - 1 else None
+                async def _send_list(aid=admin_id, text=part, reply_markup=markup):
                     return await context.bot.send_message(
                         chat_id=aid,
                         text=text,
                         parse_mode=ParseMode.MARKDOWN,
+                        reply_markup=reply_markup,
                     )
                 await _tg_call(_send_list)
-
-            async def _send_export(aid=admin_id):
-                return await context.bot.send_document(
-                    chat_id=aid,
-                    document=BytesIO(csv_bytes),
-                    filename=csv_filename,
-                    caption=f"📊 Export for *{_esc(event.title)}*",
-                    parse_mode=ParseMode.MARKDOWN,
-                )
-            await _tg_call(_send_export)
         except Exception as exc:
             logger.warning(f"Could not DM admin {admin_id}: {exc}")
 
 
 # ── Extra Admin Commands ──────────────────────────────────────────────────────
 
-@admin_only
-async def status_ot(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Admin checks the current signup list without closing the event."""
+
+async def _send_text(target, text: str, **kwargs) -> None:
+    """Reply to a message or a callback query's message."""
+    if hasattr(target, "message") and hasattr(target, "answer"):
+        await target.message.reply_text(text, **kwargs)
+    else:
+        await target.reply_text(text, **kwargs)
+
+
+async def _pick_event_or_target(update, context, prefix: str, prompt: str):
+    """Shared event picker for status/summary/export commands."""
     events = await _get_open_events()
     if not events:
         await update.message.reply_text("There are no open OT events right now.")
-        return
+        return None
+    if len(events) == 1:
+        return events[0]
+    await update.message.reply_text(
+        prompt,
+        reply_markup=select_event_keyboard(events, prefix),
+    )
+    return None
 
-    for event in events:
-        signups = await _get_signups(event)
-        list_text = format_signup_list(event, signups)
-        full = f"*CURRENT STATUS (Not Closed)*\n\n{list_text}"
-        for part in split_text_for_telegram_messages(full):
-            await update.message.reply_text(part, parse_mode=ParseMode.MARKDOWN)
+
+@admin_only
+async def status_ot(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin checks the current signup list without closing the event."""
+    event = await _pick_event_or_target(
+        update, context, "stat_event", "Select the OT to check:"
+    )
+    if event:
+        await _send_status(update.message, event)
+
+
+async def _send_status(target, event) -> None:
+    signups = await _get_signups(event)
+    full = f"*CURRENT STATUS (Not Closed)*\n\n{format_signup_list(event, signups)}"
+    for part in split_text_for_telegram_messages(full):
+        await _send_text(target, part, parse_mode=ParseMode.MARKDOWN)
+
+
+async def status_event_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await _answer_query(query)
+    await _ensure_admins_loaded()
+    if not is_admin(query.from_user.id):
+        await _deny_callback(query)
+        return
+    try:
+        event = await _get_event(int(query.data.split(":", 1)[1]))
+    except (IndexError, ValueError):
+        await query.edit_message_text("Invalid selection.")
+        return
+    if not event or not event.is_open:
+        await query.edit_message_text("That OT is no longer open.")
+        return
+    await query.edit_message_reply_markup(reply_markup=None)
+    await _send_status(query, event)
 
 
 @admin_only
@@ -1018,10 +1522,10 @@ async def remove_ot_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def remove_select_event_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Callback: admin picked which OT to remove from."""
     query = update.callback_query
-    await query.answer()
+    await _answer_query(query)
 
     if not is_admin(query.from_user.id):
-        await query.answer("Not authorised.", show_alert=True)
+        await _deny_callback(query)
         return
 
     try:
@@ -1074,10 +1578,10 @@ async def _show_remove_agent_list(query_or_msg, event):
 async def remove_agent_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Step 2: Agent was selected — show their individual day signups for removal."""
     query = update.callback_query
-    await query.answer()
+    await _answer_query(query)
 
     if not is_admin(query.from_user.id):
-        await query.answer("Not authorised.", show_alert=True)
+        await _deny_callback(query)
         return
 
     parts = query.data.split(":")
@@ -1122,10 +1626,10 @@ async def remove_agent_selected(update: Update, context: ContextTypes.DEFAULT_TY
 async def remove_day_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Step 3: A specific day signup was tapped — delete it and refresh the day list."""
     query = update.callback_query
-    await query.answer()
+    await _answer_query(query)
 
     if not is_admin(query.from_user.id):
-        await query.answer("Not authorised.", show_alert=True)
+        await _deny_callback(query)
         return
 
     parts = query.data.split(":")
@@ -1141,10 +1645,25 @@ async def remove_day_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
         signup = await sync_to_async(OTSignup.objects.select_related("agent", "ot_event").get)(id=signup_id)
         day = signup.day
         agent_name = signup.agent.agent_name
+        telegram_id = signup.agent.telegram_id
+        event_title = signup.ot_event.title
         await sync_to_async(signup.delete)()
     except OTSignup.DoesNotExist:
-        await query.answer("Already deleted.", show_alert=True)
+        await query.edit_message_text("Already deleted.")
         return
+
+    # Tell the agent so their /myot view doesn't silently change.
+    try:
+        await context.bot.send_message(
+            chat_id=telegram_id,
+            text=(
+                f"An admin removed your *{day}* signup for *{_esc(event_title)}*.\n"
+                "Use /myot to see your remaining signups."
+            ),
+            parse_mode=ParseMode.MARKDOWN,
+        )
+    except Exception as exc:
+        logger.warning("Could not notify agent %s about removed signup: %s", telegram_id, exc)
 
     # Refresh remaining signups for this agent
     agent = await sync_to_async(Agent.objects.get)(pk=agent_id)
@@ -1180,7 +1699,7 @@ async def remove_day_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
 async def remove_back_to_agents(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Go back to the agent list from the day-selection screen."""
     query = update.callback_query
-    await query.answer()
+    await _answer_query(query)
 
     if not is_admin(query.from_user.id):
         return
@@ -1199,69 +1718,113 @@ async def remove_back_to_agents(update: Update, context: ContextTypes.DEFAULT_TY
 async def summary_ot(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Admin gets a quick breakdown of hours and slots per day and class."""
     await _ensure_admins_loaded()
-    events = await _get_open_events()
-    if not events:
-        await update.message.reply_text("No open OT events.")
+    event = await _pick_event_or_target(
+        update, context, "sum_event", "Select the OT to summarise:"
+    )
+    if event:
+        await _send_summary(update.message, event)
+
+
+async def _send_summary(target, event) -> None:
+    from collections import defaultdict
+
+    signups = await _get_signups(event)
+    if not signups:
+        await _send_text(
+            target,
+            f"No signups for *{_esc(event.title)}* yet.",
+            parse_mode=ParseMode.MARKDOWN,
+        )
         return
 
-    from collections import defaultdict
-    for event in events:
-        signups = await _get_signups(event)
-        if not signups:
-            await update.message.reply_text(f"No signups for *{_esc(event.title)}* yet.", parse_mode=ParseMode.MARKDOWN)
-            continue
+    day_data = defaultdict(lambda: {'count': 0, 'hours': 0.0})
+    class_hours = defaultdict(float)
+    total_hours = 0.0
+    for signup in signups:
+        hrs = float(signup.hours)
+        day_data[signup.day]['count'] += 1
+        day_data[signup.day]['hours'] += hrs
+        class_hours[signup.class_type] += hrs
+        total_hours += hrs
 
-        day_data = defaultdict(lambda: {'count': 0, 'hours': 0.0})
-        class_hours = defaultdict(float)
-        total_hours = 0.0
+    unique_agents = len({s.agent_id for s in signups})
+    lines = [f"*OT SUMMARY - {_esc(event.title)}*\n"]
+    lines.append(f"Agents: {unique_agents}  |  Slots: {len(signups)}  |  Total: {total_hours:.1f}h\n")
+    lines.append("*By Day:*")
+    for day in event.days:
+        if day in day_data:
+            d = day_data[day]
+            lines.append(f"  {day}: {d['count']} agent(s), {d['hours']:.1f}h")
+    lines.append("\n*By Class:*")
+    for code, label in CLASS_TYPES:
+        if code in class_hours:
+            lines.append(f"  {label}: {class_hours[code]:.1f}h")
+    await _send_text(target, "\n".join(lines), parse_mode=ParseMode.MARKDOWN)
 
-        for signup in signups:
-            hrs = float(signup.hours)
-            day_data[signup.day]['count'] += 1
-            day_data[signup.day]['hours'] += hrs
-            class_hours[signup.class_type] += hrs
-            total_hours += hrs
 
-        unique_agents = len({s.agent_id for s in signups})
-        lines = [f"*OT SUMMARY - {_esc(event.title)}*\n"]
-        lines.append(f"Agents: {unique_agents}  |  Slots: {len(signups)}  |  Total: {total_hours:.1f}h\n")
-        lines.append("*By Day:*")
-        for day in event.days:
-            if day in day_data:
-                d = day_data[day]
-                lines.append(f"  {day}: {d['count']} agent(s), {d['hours']:.1f}h")
-        lines.append("\n*By Class:*")
-        for code, label in CLASS_TYPES:
-            if code in class_hours:
-                lines.append(f"  {label}: {class_hours[code]:.1f}h")
-
-        await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
+async def summary_event_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await _answer_query(query)
+    await _ensure_admins_loaded()
+    if not is_admin(query.from_user.id):
+        await _deny_callback(query)
+        return
+    try:
+        event = await _get_event(int(query.data.split(":", 1)[1]))
+    except (IndexError, ValueError):
+        await query.edit_message_text("Invalid selection.")
+        return
+    if not event or not event.is_open:
+        await query.edit_message_text("That OT is no longer open.")
+        return
+    await query.edit_message_reply_markup(reply_markup=None)
+    await _send_summary(query, event)
 
 
 @admin_only
 async def export_ot(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Admin exports the signup list as a CSV file."""
     await _ensure_admins_loaded()
-    events = await _get_open_events()
-    if not events:
-        await update.message.reply_text("No open OT events to export.")
-        return
+    event = await _pick_event_or_target(
+        update, context, "export_event", "Select the OT to export:"
+    )
+    if event:
+        await _send_export(context, update.effective_chat.id, event)
 
+
+async def _send_export(context, chat_id: int, event) -> None:
     from bot.utils import generate_csv
 
-    for event in events:
-        signups = await _get_signups(event)
-        csv_bytes = generate_csv(event, signups)
-        filename = f"OT_{event.title.replace(' ', '_')}_{event.created_at.strftime('%Y%m%d')}.csv"
-        bio = io.BytesIO(csv_bytes)
-        bio.name = filename
+    signups = await _get_signups(event)
+    csv_bytes = generate_csv(event, signups)
+    filename = f"OT_{event.title.replace(' ', '_')}_{event.created_at.strftime('%Y%m%d')}.csv"
+    bio = io.BytesIO(csv_bytes)
+    bio.name = filename
+    await context.bot.send_document(
+        chat_id=chat_id,
+        document=bio,
+        filename=filename,
+        caption=f"OT Export: {event.title} ({len(signups)} signup(s))",
+    )
 
-        await context.bot.send_document(
-            chat_id=update.effective_chat.id,
-            document=bio,
-            filename=filename,
-            caption=f"OT Export: {event.title} ({len(signups)} signup(s))",
-        )
+
+async def export_event_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await _answer_query(query)
+    await _ensure_admins_loaded()
+    if not is_admin(query.from_user.id):
+        await _deny_callback(query)
+        return
+    try:
+        event = await _get_event(int(query.data.split(":", 1)[1]))
+    except (IndexError, ValueError):
+        await query.edit_message_text("Invalid selection.")
+        return
+    if not event or not event.is_open:
+        await query.edit_message_text("That OT is no longer open.")
+        return
+    await query.edit_message_reply_markup(reply_markup=None)
+    await _send_export(context, query.message.chat_id, event)
 
 
 # ── Admin management ──────────────────────────────────────────────────────────
@@ -1333,7 +1896,7 @@ async def remove_admin_start(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 async def remove_admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    await _answer_query(query)
     if not is_admin(query.from_user.id):
         return
 
@@ -1370,7 +1933,7 @@ async def list_admins(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cancel_newot(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Cancel the /newot or /editot flow."""
-    context.user_data.clear()
+    _clear_admin_wizard(context)
     msg = "OT creation/edit cancelled."
     if update.callback_query:
         await update.callback_query.edit_message_text(msg)
@@ -1385,6 +1948,33 @@ async def cancel_newot(update: Update, context: ContextTypes.DEFAULT_TYPE):
 def _set_disabled_days(event_id: int, disabled_days: list) -> None:
     """Persist the disabled_days list for a single OT event."""
     OTEvent.objects.filter(pk=event_id).update(disabled_days=disabled_days)
+
+
+@sync_to_async
+def _count_signups_on_days(event_id: int, days: list) -> int:
+    """Existing signups on days an admin is about to close."""
+    if not days:
+        return 0
+    return OTSignup.objects.filter(ot_event_id=event_id, day__in=days).count()
+
+
+async def refresh_group_announcement(bot, event_id: int) -> None:
+    """Keep the group announcement in sync with day/config changes."""
+    event = await _get_event(event_id)
+    if not event or not event.is_open or not event.announcement_message_id:
+        return
+    keyboard = announcement_keyboard(await resolve_bot_username(bot), event.id)
+    try:
+        await _tg_call(lambda: bot.edit_message_text(
+            chat_id=settings.GROUP_CHAT_ID,
+            message_id=event.announcement_message_id,
+            text=format_announcement(event),
+            parse_mode=ParseMode.MARKDOWN,
+            reply_markup=keyboard,
+        ))
+    except Exception as exc:
+        if not is_message_not_modified(exc):
+            logger.warning("Could not refresh announcement for event %s: %s", event_id, exc)
 
 
 def _disableday_keyboard(event, pending_disabled: list) -> InlineKeyboardMarkup:
@@ -1417,11 +2007,11 @@ async def disableday_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if len(events) == 1:
         event = events[0]
-        context.user_data["disableday_pending"] = list(event.disabled_days or [])
+        context.user_data["admin_disableday_pending"] = list(event.disabled_days or [])
         await update.message.reply_text(
             f"Toggle days for *{_esc(event.title)}*:\n"
             "✅ = open to signups  |  🔒 = signups disabled",
-            reply_markup=_disableday_keyboard(event, context.user_data["disableday_pending"]),
+            reply_markup=_disableday_keyboard(event, context.user_data["admin_disableday_pending"]),
             parse_mode=ParseMode.MARKDOWN,
         )
         return
@@ -1437,9 +2027,9 @@ async def disableday_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def disableday_select_event_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Admin picked an event from the multi-OT picker for /disableday."""
     query = update.callback_query
-    await query.answer()
+    await _answer_query(query)
     if not is_admin(query.from_user.id):
-        await query.answer("Not authorised.", show_alert=True)
+        await _deny_callback(query)
         return
 
     try:
@@ -1453,11 +2043,11 @@ async def disableday_select_event_callback(update: Update, context: ContextTypes
         await query.edit_message_text("That OT event is no longer open.")
         return
 
-    context.user_data["disableday_pending"] = list(event.disabled_days or [])
+    context.user_data["admin_disableday_pending"] = list(event.disabled_days or [])
     await query.edit_message_text(
         f"Toggle days for *{_esc(event.title)}*:\n"
         "✅ = open to signups  |  🔒 = signups disabled",
-        reply_markup=_disableday_keyboard(event, context.user_data["disableday_pending"]),
+        reply_markup=_disableday_keyboard(event, context.user_data["admin_disableday_pending"]),
         parse_mode=ParseMode.MARKDOWN,
     )
 
@@ -1465,16 +2055,16 @@ async def disableday_select_event_callback(update: Update, context: ContextTypes
 async def disableday_toggle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Toggle a single day's disabled state (in-memory, not yet saved)."""
     query = update.callback_query
-    await query.answer()
+    await _answer_query(query)
     if not is_admin(query.from_user.id):
-        await query.answer("Not authorised.", show_alert=True)
+        await _deny_callback(query)
         return
 
     try:
         _prefix, event_id_str, day = query.data.split(":", 2)
         event_id = int(event_id_str)
     except (ValueError, TypeError):
-        await query.answer("Invalid data.", show_alert=True)
+        await query.edit_message_text("Invalid data.")
         return
 
     event = await _get_event(event_id)
@@ -1482,7 +2072,7 @@ async def disableday_toggle_callback(update: Update, context: ContextTypes.DEFAU
         await query.edit_message_text("This OT event is no longer open.")
         return
 
-    pending = context.user_data.setdefault("disableday_pending", list(event.disabled_days or []))
+    pending = context.user_data.setdefault("admin_disableday_pending", list(event.disabled_days or []))
     if day in pending:
         pending.remove(day)
     else:
@@ -1499,9 +2089,9 @@ async def disableday_toggle_callback(update: Update, context: ContextTypes.DEFAU
 async def disableday_done_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Save the toggled disabled_days to the DB and confirm."""
     query = update.callback_query
-    await query.answer()
+    await _answer_query(query)
     if not is_admin(query.from_user.id):
-        await query.answer("Not authorised.", show_alert=True)
+        await _deny_callback(query)
         return
 
     try:
@@ -1515,8 +2105,13 @@ async def disableday_done_callback(update: Update, context: ContextTypes.DEFAULT
         await query.edit_message_text("This OT event is no longer open.")
         return
 
-    pending = context.user_data.pop("disableday_pending", [])
+    pending = context.user_data.pop("admin_disableday_pending", [])
+    previously_disabled = set(event.disabled_days or [])
+    newly_disabled = [d for d in pending if d not in previously_disabled]
+    affected_signups = await _count_signups_on_days(event_id, newly_disabled)
+
     await _set_disabled_days(event_id, pending)
+    await refresh_group_announcement(context.bot, event_id)
 
     open_days = [d for d in event.days if d not in pending]
     locked_days = [d for d in event.days if d in pending]
@@ -1526,6 +2121,11 @@ async def disableday_done_callback(update: Update, context: ContextTypes.DEFAULT
         parts.append("✅ *Open:* " + ", ".join(open_days))
     if locked_days:
         parts.append("🔒 *Disabled:* " + ", ".join(locked_days))
+    if affected_signups:
+        parts.append(
+            f"⚠️ {affected_signups} existing signup(s) on newly closed days were kept. "
+            "Contact those agents yourself if needed."
+        )
 
     await query.edit_message_text(
         f"*{_esc(event.title)}* — day status updated:\n\n" + "\n".join(parts),
@@ -1536,8 +2136,8 @@ async def disableday_done_callback(update: Update, context: ContextTypes.DEFAULT
 async def disableday_cancel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Cancel without saving."""
     query = update.callback_query
-    await query.answer()
-    context.user_data.pop("disableday_pending", None)
+    await _answer_query(query)
+    context.user_data.pop("admin_disableday_pending", None)
     await query.edit_message_text("Cancelled. No changes were saved.")
 
 
@@ -1551,7 +2151,10 @@ def build_admin_conversation() -> ConversationHandler:
         ],
         states={
             ASK_EDIT_SELECT: [CallbackQueryHandler(edit_select_callback, pattern=r"^edit_event:")],
-            ASK_TITLE: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_title)],
+            ASK_TITLE: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_title),
+                CommandHandler("skip", receive_title),
+            ],
             ASK_DAYS: [
                 CallbackQueryHandler(toggle_day, pattern=r"^day_toggle:"),
                 CallbackQueryHandler(days_done, pattern=r"^days_done$"),
@@ -1568,7 +2171,12 @@ def build_admin_conversation() -> ConversationHandler:
                 MessageHandler(filters.TEXT & ~filters.COMMAND, receive_max_agents)
             ],
             ASK_DEADLINE: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_deadline)
+                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_deadline),
+                CommandHandler("skip", receive_deadline),
+            ],
+            ASK_REVIEW: [
+                CallbackQueryHandler(review_publish_callback, pattern=r"^review_publish$"),
+                CallbackQueryHandler(review_edit_callback, pattern=r"^review_edit$"),
             ],
         },
         fallbacks=[CommandHandler("cancel", cancel_newot)],

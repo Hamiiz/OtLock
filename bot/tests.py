@@ -1,11 +1,37 @@
-from asgiref.sync import async_to_sync
-from django.test import TestCase
+import asyncio
+from datetime import timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
-from bot.handlers.user_handlers import _create_signup
+from asgiref.sync import async_to_sync
+from asgiref.testing import ApplicationCommunicator
+from django.core.cache import cache
+from django.test import TestCase, override_settings
+from django.utils import timezone
+from telegram import Update
+from telegram.error import BadRequest
+
+from bot import bot_app
+from bot.handlers.admin_handlers import (
+    ASK_DAYS,
+    _clear_admin_wizard,
+    _close_signup_for_event,
+    _ensure_deadline_sweep,
+    approve_closure_callback,
+    closure_approval_keyboard,
+    closure_remove_callback,
+    mark_announcement_closed,
+    publish_reviewed_event,
+    receive_deadline,
+)
+from bot.handlers.user_handlers import _create_signup, confirm_message, confirm_signup
 from bot.models import Agent, OTEvent, OTSignup
+from tgbot import asgi as asgi_module
 from bot.utils import (
     announcement_keyboard,
+    format_announcement,
     generate_csv,
+    is_message_not_modified,
     split_text_for_telegram_messages,
     user_day_multi_keyboard,
     user_hour_keyboard,
@@ -17,6 +43,7 @@ from bot.utils import (
 
 class OTRegressionTests(TestCase):
     def setUp(self):
+        cache.clear()
         self.agent = Agent.objects.create(
             telegram_id=1111,
             telegram_username="agent1",
@@ -181,3 +208,346 @@ class OTRegressionTests(TestCase):
         kb = select_event_keyboard([event], "user_signup", session_id="deadbeef")
         cb = kb.inline_keyboard[0][0].callback_data
         self.assertEqual(cb, f"user_signup:deadbeef:{event.id}")
+
+    def test_is_full_counts_distinct_agents_not_signup_rows(self):
+        """One agent taking two days must occupy one slot, not two."""
+        event = self._make_event("Unique Agents")
+        event.max_agents = 1
+        event.save()
+
+        OTSignup.objects.create(agent=self.agent, ot_event=event, day="Monday", hours=2.0, class_type="IB")
+        OTSignup.objects.create(agent=self.agent, ot_event=event, day="Tuesday", hours=2.0, class_type="IB")
+        self.assertEqual(event.signup_count, 2)
+        self.assertTrue(event.is_full())
+
+        other = Agent.objects.create(telegram_id=2222, agent_name="Agent Two")
+        _, status = async_to_sync(_create_signup)(
+            agent=other,
+            event=event,
+            day="Monday",
+            hours=4.0,
+            class_type="DIALER",
+        )
+        self.assertEqual(status, "full")
+
+    def test_capacity_signup_completes_without_error_after_closure_notification(self):
+        event = self._make_event("One Slot OT")
+        event.max_agents = 1
+        event.announcement_message_id = 123
+        event.save()
+
+        context = SimpleNamespace(
+            user_data={
+                "event_id": event.id,
+                "agent_id": self.agent.id,
+                "agent_name": self.agent.agent_name,
+                "class_type": "IB",
+                "day_hours": {"Monday": 2.0},
+                "wizard_session_id": "deadbeef",
+            },
+            bot=AsyncMock(),
+        )
+        context.bot.edit_message_text = AsyncMock()
+        context.bot.send_message = AsyncMock(
+            side_effect=[SimpleNamespace(message_id=456), SimpleNamespace(message_id=789)]
+        )
+        message = SimpleNamespace(text="confirm", reply_text=AsyncMock())
+
+        with override_settings(ADMIN_IDS=[9999]):
+            result = async_to_sync(confirm_message)(
+                SimpleNamespace(message=message), context
+            )
+
+        self.assertEqual(result, -1)  # ConversationHandler.END
+        self.assertEqual(OTSignup.objects.filter(ot_event=event).count(), 1)
+        self.assertFalse(OTEvent.objects.get(pk=event.id).is_open)
+        self.assertEqual(message.reply_text.await_count, 1)
+
+    def test_callback_capacity_signup_also_avoids_async_db_error(self):
+        event = self._make_event("One Slot Callback OT")
+        event.max_agents = 1
+        event.save()
+
+        context = SimpleNamespace(
+            user_data={
+                "event_id": event.id,
+                "agent_id": self.agent.id,
+                "agent_name": self.agent.agent_name,
+                "class_type": "DIALER",
+                "day_hours": {"Monday": 2.0},
+                "wizard_session_id": "deadbeef",
+            },
+            bot=AsyncMock(),
+        )
+        context.bot.send_message = AsyncMock(return_value=SimpleNamespace(message_id=456))
+        query = AsyncMock()
+        query.data = "uconfirm:deadbeef:yes"
+        query.edit_message_text = AsyncMock()
+
+        with override_settings(ADMIN_IDS=[9999]):
+            result = async_to_sync(confirm_signup)(
+                Update(update_id=9, callback_query=query), context
+            )
+
+        self.assertEqual(result, -1)
+        self.assertEqual(OTSignup.objects.filter(ot_event=event).count(), 1)
+        self.assertFalse(OTEvent.objects.get(pk=event.id).is_open)
+
+    def test_announcement_labels_max_agents_when_limit_is_set(self):
+        event = self._make_event("Max Agents Label")
+        event.max_agents = 5
+        event.save()
+        self.assertIn("*Max Agents:* 5", format_announcement(event))
+
+    def test_closure_keyboard_offers_edit_and_once_only_group_post(self):
+        kb = closure_approval_keyboard(7)
+        callbacks = [btn.callback_data for row in kb.inline_keyboard for btn in row]
+        self.assertIn("closure_edit:7", callbacks)
+        self.assertIn("approve_closure:7", callbacks)
+        self.assertIn("skip_closure:7", callbacks)
+
+    def test_publish_reviewed_event_sends_deeplink_and_schedules_deadline(self):
+        class FakeJobQueue:
+            def __init__(self):
+                self.jobs = []
+
+            def run_once(self, callback, when, data, name):
+                self.jobs.append(name)
+
+        context = SimpleNamespace(
+            user_data={
+                "admin_title": "zcvdfsdfvbnfh",
+                "admin_final_days": ["Monday"],
+                "admin_final_time_slots": {"Monday": [2.0]},
+                "admin_max_agents": None,
+                "admin_pending_deadline": timezone.now() + timedelta(hours=1),
+            },
+            bot=AsyncMock(),
+            job_queue=FakeJobQueue(),
+        )
+        context.bot.get_me = AsyncMock(return_value=SimpleNamespace(username="TestOTBot"))
+        context.bot.send_message = AsyncMock(return_value=SimpleNamespace(message_id=4321))
+        query = AsyncMock()
+        query.from_user = SimpleNamespace(id=9999)
+        query.edit_message_text = AsyncMock()
+        update = Update(update_id=1, callback_query=query)
+
+        with override_settings(BOT_USERNAME="", GROUP_CHAT_ID=-1001234567890), patch(
+            "bot.utils._resolved_bot_username", ""
+        ):
+            async_to_sync(publish_reviewed_event)(update, context)
+
+        event = OTEvent.objects.get(title="zcvdfsdfvbnfh")
+        group_calls = [
+            call for call in context.bot.send_message.await_args_list
+            if call.kwargs.get("chat_id") == -1001234567890
+        ]
+        self.assertEqual(len(group_calls), 1)
+        markup = group_calls[0].kwargs["reply_markup"]
+        self.assertEqual(
+            markup.inline_keyboard[0][0].url,
+            f"https://t.me/TestOTBot?start=signup_{event.id}",
+        )
+        self.assertEqual(context.job_queue.jobs, [f"deadline_alert_{event.id}"])
+
+    def test_receive_deadline_does_not_publish_without_days_and_slots(self):
+        message = SimpleNamespace(text="0.05", reply_text=AsyncMock())
+        result = async_to_sync(receive_deadline)(
+            SimpleNamespace(message=message), SimpleNamespace(user_data={})
+        )
+        self.assertEqual(result, ASK_DAYS)
+        message.reply_text.assert_awaited_once()
+        self.assertEqual(OTEvent.objects.count(), 0)
+
+    def test_closing_event_sends_editable_list_without_csv(self):
+        event = self._make_event("Close Review")
+        OTSignup.objects.create(
+            agent=self.agent,
+            ot_event=event,
+            day="Monday",
+            hours=2.0,
+            class_type="IB",
+        )
+        context = SimpleNamespace(bot=AsyncMock())
+        with override_settings(ADMIN_IDS=[9999]), patch("bot.utils.generate_csv") as generate_csv:
+            async_to_sync(_close_signup_for_event)(event, context)
+
+        generate_csv.assert_not_called()
+        context.bot.send_document.assert_not_awaited()
+        kwargs = context.bot.send_message.await_args.kwargs
+        self.assertTrue(
+            kwargs["reply_markup"].inline_keyboard[0][0].callback_data.startswith("closure_edit:")
+        )
+
+    def test_closure_remove_callback_deletes_signup_and_notifies_agent(self):
+        event = self._make_event("Closure Edit")
+        signup = OTSignup.objects.create(
+            agent=self.agent,
+            ot_event=event,
+            day="Monday",
+            hours=2.0,
+            class_type="IB",
+        )
+        query = AsyncMock()
+        query.data = f"closure_remove:{event.id}:{signup.id}"
+        query.from_user = SimpleNamespace(id=9999)
+        query.edit_message_text = AsyncMock()
+        context = SimpleNamespace(bot=AsyncMock())
+
+        with override_settings(ADMIN_IDS=[9999]):
+            async_to_sync(closure_remove_callback)(
+                Update(update_id=2, callback_query=query), context
+            )
+
+        self.assertFalse(OTSignup.objects.filter(pk=signup.id).exists())
+        query.edit_message_text.assert_awaited()
+        context.bot.send_message.assert_awaited_once()
+
+    def test_approve_closure_generates_and_sends_csv_only_after_confirmation(self):
+        event = self._make_event("Confirm Closure")
+        OTSignup.objects.create(
+            agent=self.agent,
+            ot_event=event,
+            day="Monday",
+            hours=2.0,
+            class_type="IB",
+        )
+        query = AsyncMock()
+        query.data = f"approve_closure:{event.id}"
+        query.from_user = SimpleNamespace(id=9999)
+        query.edit_message_text = AsyncMock()
+        context = SimpleNamespace(bot=AsyncMock())
+
+        with override_settings(ADMIN_IDS=[9999], GROUP_CHAT_ID=-1001234567890), patch(
+            "bot.utils.generate_csv", return_value=b"csv"
+        ) as generate_csv, patch(
+            "bot.handlers.admin_handlers.post_final_list_to_group", new_callable=AsyncMock
+        ) as post_final:
+            async_to_sync(approve_closure_callback)(
+                Update(update_id=3, callback_query=query), context
+            )
+
+        generate_csv.assert_called_once()
+        post_final.assert_awaited_once()
+        context.bot.send_document.assert_awaited_once()
+        self.assertEqual(
+            context.bot.send_document.await_args.kwargs["chat_id"], 9999
+        )
+        context.bot.send_message.assert_not_awaited()
+
+    def test_mark_announcement_closed_removes_signup_keyboard(self):
+        event = self._make_event("Close Me")
+        event.announcement_message_id = 123
+        event.save()
+
+        bot = AsyncMock()
+        async_to_sync(mark_announcement_closed)(bot, event)
+
+        bot.edit_message_text.assert_awaited_once()
+        kwargs = bot.edit_message_text.await_args.kwargs
+        self.assertEqual(kwargs["chat_id"], event.group_chat_id)
+        self.assertEqual(kwargs["message_id"], 123)
+        self.assertTrue(all(not row for row in kwargs["reply_markup"].inline_keyboard))
+        self.assertIn("CLOSED", kwargs["text"])
+
+
+class BotStabilityTests(TestCase):
+    def test_message_not_modified_is_treated_as_harmless(self):
+        exc = BadRequest("Message is not modified: specified new message content and reply markup are the same")
+        self.assertTrue(is_message_not_modified(exc))
+        self.assertFalse(is_message_not_modified(RuntimeError("boom")))
+
+    def test_admin_wizard_reset_preserves_agent_state(self):
+        user_data = {
+            "event_id": 12,
+            "selected_days": ["Monday"],
+            "admin_title": "Stale OT",
+            "admin_selected_days": ["Tuesday"],
+        }
+        _clear_admin_wizard(SimpleNamespace(user_data=user_data))
+        self.assertEqual(user_data["event_id"], 12)
+        self.assertEqual(user_data["selected_days"], ["Monday"])
+        self.assertNotIn("admin_title", user_data)
+        self.assertNotIn("admin_selected_days", user_data)
+
+    def test_deadline_sweep_is_registered_only_once(self):
+        class FakeJobQueue:
+            def __init__(self):
+                self._jobs = []
+                self.registrations = []
+
+            def jobs(self):
+                return list(self._jobs)
+
+            def run_repeating(self, callback, interval, first, name):
+                self.registrations.append((callback, interval, first, name))
+                self._jobs.append(SimpleNamespace(name=name))
+
+        queue = FakeJobQueue()
+        source = SimpleNamespace(job_queue=queue)
+
+        _ensure_deadline_sweep(source)
+        _ensure_deadline_sweep(source)
+
+        self.assertEqual(len(queue.registrations), 1)
+        self.assertEqual(queue.registrations[0][3], "overdue_deadline_sweep")
+
+    def test_webhook_updates_are_serialized(self):
+        class FakeApp:
+            def __init__(self):
+                self.active = 0
+                self.peak = 0
+                self.processed = 0
+
+            async def process_update(self, update):
+                self.active += 1
+                self.peak = max(self.peak, self.active)
+                await asyncio.sleep(0.01)
+                self.active -= 1
+                self.processed += 1
+
+        async def run():
+            fake = FakeApp()
+            with patch.object(bot_app, "ensure_ptb_started", AsyncMock(return_value=fake)):
+                await asyncio.gather(
+                    *(bot_app.process_update_safely(object()) for _ in range(5))
+                )
+            return fake
+
+        fake = async_to_sync(run)()
+        self.assertEqual(fake.processed, 5)
+        self.assertEqual(fake.peak, 1)
+
+    def test_asgi_lifespan_starts_and_stops_ptb(self):
+        async def run():
+            communicator = ApplicationCommunicator(
+                asgi_module.application, {"type": "lifespan"}
+            )
+            with patch(
+                "bot.bot_app.ensure_ptb_started", new_callable=AsyncMock
+            ) as start, patch(
+                "bot.bot_app.shutdown_ptb", new_callable=AsyncMock
+            ) as stop:
+                await communicator.send_input({"type": "lifespan.startup"})
+                startup = await communicator.receive_output()
+                await communicator.send_input({"type": "lifespan.shutdown"})
+                shutdown = await communicator.receive_output()
+                self.assertEqual(startup["type"], "lifespan.startup.complete")
+                self.assertEqual(shutdown["type"], "lifespan.shutdown.complete")
+                start.assert_awaited_once()
+                stop.assert_awaited_once()
+
+        async_to_sync(run)()
+
+    def test_error_handler_acknowledges_failed_callback(self):
+        query = AsyncMock()
+        query.data = "day_toggle:deadbeef:Monday"
+        query.from_user = SimpleNamespace(id=1111)
+        update = Update(update_id=1, callback_query=query)
+        context = SimpleNamespace(error=RuntimeError("boom"))
+
+        async_to_sync(bot_app._ptb_error_handler)(update, context)
+
+        query.answer.assert_awaited()
+        self.assertTrue(query.answer.await_args.kwargs["show_alert"])
+        query.edit_message_text.assert_awaited_once()

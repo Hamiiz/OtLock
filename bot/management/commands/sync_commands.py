@@ -36,7 +36,9 @@ class Command(BaseCommand):
             private_commands = [
                 BotCommand("start", "Start signup / Main Menu"),
                 BotCommand("myot", "View your signups"),
-                BotCommand("cancelot", "Cancel your signup"),
+                BotCommand("cancel", "Leave the signup wizard"),
+                BotCommand("help", "Show bot help"),
+                BotCommand("cancelot", "Delete OT event (Admin)"),
                 BotCommand("newot", "Create a new OT Event (Admin)"),
                 BotCommand("editot", "Edit active OT Event (Admin)"),
                 BotCommand("closesignup", "Close active OT (Admin)"),
@@ -47,6 +49,7 @@ class Command(BaseCommand):
                 BotCommand("removeadmin", "Remove an Admin (SuperAdmin)"),
                 BotCommand("listadmins", "List all Admins (Admin)"),
                 BotCommand("remove", "Remove a user's signup (Admin)"),
+                BotCommand("disableday", "Close selected days (Admin)"),
             ]
 
             # 1. Update commands for Private Chats

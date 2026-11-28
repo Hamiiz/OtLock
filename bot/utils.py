@@ -3,9 +3,11 @@ Shared utilities for the OT Signup Bot.
 """
 from __future__ import annotations
 
+import logging
 from decimal import Decimal
 from typing import List
 
+from django.conf import settings
 from django.utils import timezone
 
 from telegram import (
@@ -14,9 +16,46 @@ from telegram import (
     KeyboardButton,
     ReplyKeyboardMarkup,
 )
+from telegram.error import BadRequest
+
+logger = logging.getLogger(__name__)
 
 # Telegram Bot API hard limit for sendMessage text.
+
 TELEGRAM_MAX_MESSAGE_LENGTH = 4096
+
+_resolved_bot_username: str = ""
+
+
+async def resolve_bot_username(bot) -> str:
+    """Return the bot username, resolving it from Telegram if not configured.
+
+    A missing ``BOT_USERNAME`` setting previously produced announcements with
+    no Sign Up button. Asking Telegram for ``getMe`` makes the link reliable
+    without requiring an extra environment variable.
+    """
+    global _resolved_bot_username
+    username = (settings.BOT_USERNAME or "").strip().lstrip("@")
+    if username:
+        return username
+    if _resolved_bot_username:
+        return _resolved_bot_username
+    try:
+        me = await bot.get_me()
+        _resolved_bot_username = (me.username or "").lstrip("@")
+    except Exception as exc:
+        logger.warning("Could not resolve bot username for deeplink: %s", exc)
+    return _resolved_bot_username
+
+
+def is_message_not_modified(exc: Exception) -> bool:
+    """True when Telegram rejected an edit because nothing actually changed.
+
+    This happens routinely when an agent double-taps a keyboard button. It is
+    *not* a failed interaction: the wizard state must be preserved and the
+    callback acknowledged, instead of ending the conversation.
+    """
+    return isinstance(exc, BadRequest) and "message is not modified" in str(exc).lower()
 
 
 def split_text_for_telegram_messages(
@@ -221,7 +260,7 @@ def user_days_reply_keyboard(available_days: list[str] | None = None) -> ReplyKe
     """Reply keyboard for day toggling + completion."""
     days = available_days if available_days is not None else ALL_DAYS
     buttons = [[KeyboardButton(day)] for day in days]
-    buttons.append([KeyboardButton("Done")])
+    buttons.append([KeyboardButton("Done"), KeyboardButton("Exit")])
     return ReplyKeyboardMarkup(buttons, resize_keyboard=True, one_time_keyboard=False)
 
 
@@ -232,12 +271,14 @@ def user_hours_reply_keyboard(slots: list[float]) -> ReplyKeyboardMarkup:
 
     hour_labels = [_fmt(float(s)) for s in sorted(set(slots))]
     buttons = [[KeyboardButton(lbl)] for lbl in hour_labels]
+    buttons.append([KeyboardButton("Exit")])
     return ReplyKeyboardMarkup(buttons, resize_keyboard=True, one_time_keyboard=False)
 
 
 def user_class_reply_keyboard() -> ReplyKeyboardMarkup:
     """Reply keyboard for class type selection."""
     buttons = [[KeyboardButton(label)] for _code, label in CLASS_TYPES]
+    buttons.append([KeyboardButton("Exit")])
     return ReplyKeyboardMarkup(buttons, resize_keyboard=True, one_time_keyboard=False)
 
 
@@ -263,12 +304,15 @@ def format_announcement(event) -> str:
     if event.deadline:
         local_dl = timezone.localtime(event.deadline)
         deadline_str = f"\n*Signup closes:* {local_dl.strftime('%d %b %Y %H:%M')} EAT"
+    disabled = list(getattr(event, "disabled_days", None) or [])
+    disabled_str = f"\n*Closed days:* {', '.join(disabled)}" if disabled else ""
+    max_label = "Max Agents" if event.max_agents else "Max Sign-ups"
     return (
         f"*OT ANNOUNCEMENT*\n\n"
         f"*{_esc(event.title)}*\n\n"
         f"*Available Days:*\n  {days_str}\n\n"
         f"*Time Slots:*\n{slots_block}\n\n"
-        f"*Max Sign-ups:* {max_str}{deadline_str}"
+        f"*{max_label}:* {max_str}{deadline_str}{disabled_str}"
     )
 
 

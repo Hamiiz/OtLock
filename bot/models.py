@@ -38,12 +38,18 @@ class OTEvent(models.Model):
 
     @property
     def signup_count(self):
+        """Number of signup rows (day/hour slots). Used by reports/dashboard."""
         return self.signups.count()
+
+    @property
+    def unique_agent_count(self):
+        """Number of distinct agents signed up. This is what max_agents limits."""
+        return self.signups.values("agent_id").distinct().count()
 
     def is_full(self):
         if self.max_agents is None:
             return False
-        return self.signup_count >= self.max_agents
+        return self.unique_agent_count >= self.max_agents
 
 
 class Agent(models.Model):

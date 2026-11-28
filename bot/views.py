@@ -23,9 +23,15 @@ from django.db.models import Count
 from telegram import Bot, Update
 from telegram.constants import ParseMode
 
-from bot.bot_app import get_ptb_application
+from bot.bot_app import ensure_ptb_started, process_update_safely
 from bot.models import OTEvent, OTSignup, Agent
-from bot.utils import format_announcement, format_signup_list, announcement_keyboard, _esc
+from bot.utils import (
+    format_announcement,
+    format_signup_list,
+    announcement_keyboard,
+    resolve_bot_username,
+    _esc,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -40,17 +46,15 @@ async def telegram_webhook(request):
         return JsonResponse({"status": "only POST allowed"}, status=405)
 
     try:
-        app = get_ptb_application()
+        app = await ensure_ptb_started()
         if not app:
             return JsonResponse({"status": "error", "message": "Bot not configured"}, status=500)
 
-        # Initialize once — safe to call repeatedly, PTB is idempotent here.
-        if not app._initialized:
-            await app.initialize()
-
         payload = json.loads(request.body.decode("utf-8"))
         update = Update.de_json(payload, app.bot)
-        await app.process_update(update)
+        # Serialized: two simultaneous webhook requests must not interleave
+        # ConversationHandler state for the same user.
+        await process_update_safely(update)
 
         return JsonResponse({"status": "ok"})
     except Exception as exc:
@@ -163,7 +167,7 @@ def ot_create_view(request):
         
         async def _send():
             bot_obj = Bot(token=settings.TELEGRAM_BOT_TOKEN)
-            keyboard = announcement_keyboard(settings.BOT_USERNAME, event.id)
+            keyboard = announcement_keyboard(await resolve_bot_username(bot_obj), event.id)
             msg = await bot_obj.send_message(
                 chat_id=settings.GROUP_CHAT_ID,
                 text=announcement,

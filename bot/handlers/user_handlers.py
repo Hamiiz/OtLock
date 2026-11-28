@@ -10,6 +10,7 @@ Flow:
 """
 from __future__ import annotations
 
+import logging
 import re
 import secrets
 
@@ -27,6 +28,9 @@ from telegram.ext import (
 from telegram.constants import ParseMode
 
 from bot.models import Agent, OTEvent, OTSignup
+
+logger = logging.getLogger(__name__)
+
 from bot.utils import (
     user_event_reply_keyboard,
     user_days_reply_keyboard,
@@ -41,6 +45,7 @@ from bot.utils import (
     ALL_DAYS,
     _hours_label,
     _esc,
+    is_message_not_modified,
 )
 
 # ── Conversation states ──────────────────────────────────────────────────────
@@ -385,6 +390,8 @@ async def _start_signup_flow(update: Update, context: ContextTypes.DEFAULT_TYPE,
         context.user_data["day_hours"] = {}
         context.user_data["event_days"] = selectable_days
         context.user_data["disabled_days"] = list(disabled_days)
+        context.user_data["blocked_other_ot_days"] = sorted(other_ot_disabled)
+        context.user_data["closed_admin_days"] = sorted(admin_disabled)
         context.user_data["signup_time_slots"] = dict(event.time_slots or {})
 
         already_note = ""
@@ -405,7 +412,7 @@ async def _start_signup_flow(update: Update, context: ContextTypes.DEFAULT_TYPE,
         await _send_text(
             f"Welcome back, *{_esc(existing_agent.agent_name)}*!\n\n"
             f"Signing up for: *{_esc(event.title)}*{already_note}{blocked_note}\n\n"
-            "Select the days you want to work OT.\n"
+            "*Step 2 of 5* — Select the days you want to work OT.\n"
             "Tap a day to toggle it, then press Done.",
             reply_markup=user_days_reply_keyboard(selectable_days),
             parse_mode=ParseMode.MARKDOWN,
@@ -421,6 +428,8 @@ async def _start_signup_flow(update: Update, context: ContextTypes.DEFAULT_TYPE,
     context.user_data["day_hours"] = {}
     context.user_data["event_days"] = selectable_days
     context.user_data["disabled_days"] = list(admin_disabled)
+    context.user_data["blocked_other_ot_days"] = []
+    context.user_data["closed_admin_days"] = sorted(admin_disabled)
     context.user_data["signup_time_slots"] = dict(event.time_slots or {})
 
     if not selectable_days:
@@ -433,7 +442,7 @@ async def _start_signup_flow(update: Update, context: ContextTypes.DEFAULT_TYPE,
 
     await _send_text(
         f"Welcome! You're signing up for *{_esc(event.title)}*.\n\n"
-        "Please enter your *agent name* exactly as it appears in your roster:",
+        "*Step 1 of 5* — Please enter your *agent name* exactly as it appears in your roster:",
         parse_mode=ParseMode.MARKDOWN,
     )
     return _ASK_NAME
@@ -446,6 +455,8 @@ async def receive_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not agent_name:
         await update.message.reply_text("Please enter a valid name.")
         return _ASK_NAME
+    if agent_name.lower() in ("exit", "cancel"):
+        return await cancel_signup(update, context)
 
     # Reject stale OT-picker button presses (e.g. "OT 5 | Night OT shift").
     # This happens when Telegram's persistent reply keyboard still shows the
@@ -475,13 +486,22 @@ async def receive_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
     disabled_days = context.user_data.get("disabled_days") or []
     event_days = context.user_data.get("event_days") or []
     blocked_note = ""
-    if disabled_days:
-        blocked_note = (
-            f"\n_(Blocked in another OT: {', '.join(disabled_days)})_"
+    other_ot_days = context.user_data.get("blocked_other_ot_days") or []
+    admin_days = context.user_data.get("closed_admin_days") or []
+    if not other_ot_days and not admin_days:
+        # Older sessions may not have the split fields yet.
+        admin_days = list(disabled_days)
+    if other_ot_days:
+        blocked_note += (
+            f"\n_(Unavailable — already booked in another OT: {', '.join(other_ot_days)})_"
+        )
+    if admin_days:
+        blocked_note += (
+            f"\n_(Closed by admin: {', '.join(admin_days)})_"
         )
     await update.message.reply_text(
         f"Name saved: *{_esc(agent_name)}*{blocked_note}\n\n"
-        "Select the days you want to work OT.\n"
+        "*Step 2 of 5* — Select the days you want to work OT.\n"
         "Tap a day to toggle it, then press Done.",
         reply_markup=user_days_reply_keyboard(event_days),
         parse_mode=ParseMode.MARKDOWN,
@@ -565,6 +585,9 @@ async def pick_days_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     selected = context.user_data.setdefault("selected_days", [])
     text = update.message.text.strip()
 
+    if text.lower() in ("exit", "cancel"):
+        return await cancel_signup(update, context)
+
     if text.lower() == "done":
         if not selected:
             await update.message.reply_text("Select at least one day before pressing Done.")
@@ -611,7 +634,7 @@ async def _ask_next_hours_message(update: Update, context: ContextTypes.DEFAULT_
         return await _ask_next_hours_message(update, context)
 
     await update.message.reply_text(
-        f"For *{day}*, select the hours you can work:",
+        f"*Step 3 of 5* — For *{day}*, select the hours you can work:",
         parse_mode=ParseMode.MARKDOWN,
         reply_markup=user_hours_reply_keyboard(slots),
     )
@@ -633,6 +656,8 @@ async def pick_hours_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return ConversationHandler.END
 
     text = update.message.text.strip()
+    if text.lower() in ("exit", "cancel"):
+        return await cancel_signup(update, context)
     hours = _parse_hours_from_text(text)
     if hours is None:
         await update.message.reply_text("Please choose one of the hour buttons.")
@@ -652,8 +677,9 @@ async def pick_hours_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 async def _ask_class_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Select your class type (applies to all your selected days):",
+        "*Step 4 of 5* — Select your class type (applies to all your selected days):",
         reply_markup=user_class_reply_keyboard(),
+        parse_mode=ParseMode.MARKDOWN,
     )
     return PICK_CLASS
 
@@ -664,7 +690,10 @@ async def pick_class_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
         context.user_data.clear()
         return ConversationHandler.END
 
-    class_type = _parse_class_from_text(update.message.text or "")
+    text = (update.message.text or "").strip()
+    if text.lower() in ("exit", "cancel"):
+        return await cancel_signup(update, context)
+    class_type = _parse_class_from_text(text)
     if not class_type:
         await update.message.reply_text(
             "Invalid class type. Tap one of the buttons.",
@@ -688,7 +717,7 @@ async def pick_class_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return ConversationHandler.END
 
     summary_lines = [
-        "*Signup Summary*",
+        "*Step 5 of 5 — Signup Summary*",
         f"Agent: *{_esc(agent_name)}*",
         f"Class: *{_esc(class_label)}*",
         "",
@@ -761,6 +790,7 @@ async def confirm_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return ConversationHandler.END
 
     saved = []
+    skipped_disabled = []
     blocked_other_open = False
     event_full = False
 
@@ -784,17 +814,17 @@ async def confirm_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             event_full = True
             break
         elif status == "duplicate_day":
+            context.user_data.clear()
             await update.message.reply_text(
-              "You have already signed up for this day in another open OT event. Please pick other days."
+              "You already have a signup for this day in another open OT. "
+              "You can join other OTs, but not on the same day.",
+              reply_markup=ReplyKeyboardRemove(),
             )
             return ConversationHandler.END
         elif status == "day_disabled":
-            await update.message.reply_text(
-                f"Signups for *{day}* have been closed by an admin. "
-                "Send /start to see which days are still available.",
-                parse_mode=ParseMode.MARKDOWN,
-            )
-            return ConversationHandler.END
+            context.user_data.clear()
+            skipped_disabled.append(day)
+            continue
         elif status in ("gone", "closed"):
             context.user_data.clear()
             await update.message.reply_text(
@@ -806,15 +836,27 @@ async def confirm_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.clear()
         if blocked_other_open:
             await update.message.reply_text(
-                "You already have an active OT signup in another open event. You cannot sign up for more than one OT at the same time.",
+                "You already have a signup for that day in another open OT.\n"
+                "You can join other OTs, but not on the same day.",
+                reply_markup=ReplyKeyboardRemove(),
             )
         elif event_full:
             await update.message.reply_text(
                 f"The OT signup for *{_esc(event.title)}* is currently full.",
                 parse_mode=ParseMode.MARKDOWN,
+                reply_markup=ReplyKeyboardRemove(),
+            )
+        elif skipped_disabled:
+            await update.message.reply_text(
+                f"Signups for {', '.join(skipped_disabled)} were closed by an admin while you were "
+                "choosing. No new days were saved. Send /start to pick again.",
+                reply_markup=ReplyKeyboardRemove(),
             )
         else:
-            await update.message.reply_text("You were already signed up for all selected days.")
+            await update.message.reply_text(
+                "You were already signed up for all selected days.",
+                reply_markup=ReplyKeyboardRemove(),
+            )
         return ConversationHandler.END
 
     class_label = dict(CLASS_TYPES).get(class_type, "")
@@ -826,6 +868,9 @@ async def confirm_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ]
     for day, hours in _sorted_day_hours(dict(saved)):
         lines.append(f"  {day}: {_hours_label(day, hours)}")
+    if skipped_disabled:
+        lines.append("")
+        lines.append("_Skipped (closed by admin): " + ", ".join(skipped_disabled) + "_")
     lines += ["", "Good luck with your OT!", "Your commitment is final and cannot be cancelled."]
 
     await update.message.reply_text(
@@ -838,8 +883,13 @@ async def confirm_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     from bot.handlers.admin_handlers import begin_ot_closure_with_admin_approval
     ev2 = await _get_event_row_by_pk(event.id)
     context.user_data.clear()
-    if ev2 and ev2.max_agents and ev2.is_full():
-        await begin_ot_closure_with_admin_approval(context.bot, ev2.id, "capacity")
+    if ev2 and ev2.max_agents and await _event_is_full(ev2):
+        # The signup is already complete: a notification failure must not send
+        # the agent a generic error after their confirmation.
+        try:
+            await begin_ot_closure_with_admin_approval(context.bot, ev2.id, "capacity")
+        except Exception as exc:
+            logger.exception("Could not start capacity closure for event %s: %s", ev2.id, exc)
 
     return ConversationHandler.END
 
@@ -883,7 +933,9 @@ async def toggle_day(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 disabled_days=disabled_days,
             )
         )
-    except Exception:
+    except Exception as exc:
+        if is_message_not_modified(exc):
+            return PICK_DAYS
         await query.message.reply_text(
             "Could not update that message. Please send /start to sign up again.",
             parse_mode=ParseMode.MARKDOWN,
@@ -1002,7 +1054,10 @@ async def _ask_next_hours(query_or_msg, context: ContextTypes.DEFAULT_TYPE):
             ),
             parse_mode=ParseMode.MARKDOWN,
         )
-    except Exception:
+    except Exception as exc:
+        if is_message_not_modified(exc):
+            # Duplicate tap on the same hour keyboard: harmless, keep the wizard.
+            return PICK_HOURS
         context.user_data.clear()
         try:
             await query_or_msg.message.reply_text(
@@ -1060,7 +1115,9 @@ async def _ask_class(query_or_msg, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=class_keyboard(context.user_data["wizard_session_id"]),
             parse_mode=ParseMode.MARKDOWN,
         )
-    except Exception:
+    except Exception as exc:
+        if is_message_not_modified(exc):
+            return PICK_CLASS
         context.user_data.clear()
         try:
             await query_or_msg.message.reply_text(
@@ -1118,7 +1175,9 @@ async def pick_class(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=confirm_keyboard(context.user_data["wizard_session_id"]),
             parse_mode=ParseMode.MARKDOWN,
         )
-    except Exception:
+    except Exception as exc:
+        if is_message_not_modified(exc):
+            return CONFIRM
         return await _end_signup_session(
             query,
             context,
@@ -1205,6 +1264,7 @@ async def confirm_signup(update: Update, context: ContextTypes.DEFAULT_TYPE):
     class_label = dict(CLASS_TYPES).get(class_type, "")
 
     saved = []
+    skipped_disabled = []
     blocked_other_open = False
     event_full = False
     for day, hours in _sorted_day_hours(day_hours):
@@ -1225,9 +1285,16 @@ async def confirm_signup(update: Update, context: ContextTypes.DEFAULT_TYPE):
             elif status == "full":
                 event_full = True
                 break
+            elif status == "day_disabled":
+                # Admin closed this day while the agent was in the wizard.
+                # Skip only that day and keep the rest of the selection.
+                skipped_disabled.append(day)
+                continue
             elif status == "duplicate_day":
+                context.user_data.clear()
                 await query.edit_message_text(
-                  "You have already signed up for this day in another open OT event. Please pick other days."
+                  "You already have a signup for this day in another open OT. "
+                  "You can join other OTs, but not on the same day."
                 )
                 return ConversationHandler.END
             elif status == "gone":
@@ -1264,13 +1331,18 @@ async def confirm_signup(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             if blocked_other_open:
                 await query.edit_message_text(
-                    "You already have an active OT signup in another open event.\n"
-                    "You cannot sign up for more than one OT at the same time."
+                    "You already have a signup for that day in another open OT.\n"
+                    "You can join other OTs, but not on the same day."
                 )
             elif event_full:
                 await query.edit_message_text(
                     f"The OT signup for *{_esc(event.title)}* is currently full.",
                     parse_mode=ParseMode.MARKDOWN,
+                )
+            elif skipped_disabled:
+                await query.edit_message_text(
+                    f"Signups for {', '.join(skipped_disabled)} were closed by an admin "
+                    "while you were choosing. No new days were saved. Send /start to pick again."
                 )
             else:
                 await query.edit_message_text("You were already signed up for all selected days.")
@@ -1286,6 +1358,11 @@ async def confirm_signup(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lines = ["*Signed up!*\n", f"*{_esc(event.title)}*", f"Class: {_esc(class_label)}\n"]
     for day, hours in _sorted_day_hours(dict(saved)):
         lines.append(f"  {day}: {_hours_label(day, hours)}")
+    if skipped_disabled:
+        lines.append("")
+        lines.append(
+            "_Skipped (closed by admin): " + ", ".join(skipped_disabled) + "_"
+        )
     lines += ["", "Good luck with your OT!", "Your commitment is final and cannot be cancelled."]
 
     try:
@@ -1303,8 +1380,13 @@ async def confirm_signup(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     ev2 = await _get_event_row_by_pk(event.id)
     context.user_data.clear()
-    if ev2 and ev2.max_agents and ev2.is_full():
-        await begin_ot_closure_with_admin_approval(context.bot, ev2.id, "capacity")
+    if ev2 and ev2.max_agents and await _event_is_full(ev2):
+        # The signup is already complete: a notification failure must not send
+        # the agent a generic error after their confirmation.
+        try:
+            await begin_ot_closure_with_admin_approval(context.bot, ev2.id, "capacity")
+        except Exception as exc:
+            logger.exception("Could not start capacity closure for event %s: %s", ev2.id, exc)
 
     return ConversationHandler.END
 
@@ -1329,6 +1411,43 @@ async def _outdated_signup_callback(update: Update, context: ContextTypes.DEFAUL
         context,
         "This signup session is no longer valid. Please send /start again.",
     )
+
+
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Role-aware help so agents aren't confronted with admin-only commands."""
+    if update.effective_chat.type != "private":
+        await update.effective_message.reply_text("Please message me privately to see help.")
+        return
+
+    lines = [
+        "*OT Bot Help*\n",
+        "*For agents:*",
+        "  /start — sign up for an open OT",
+        "  /myot — view your active signups",
+        "  /cancel — leave the signup wizard without saving",
+        "",
+        "Signups are final once confirmed. Contact an admin if you need changes.",
+    ]
+
+    try:
+        from bot.handlers.admin_handlers import is_admin
+        if is_admin(update.effective_user.id):
+            lines += [
+                "",
+                "*For admins:*",
+                "  /newot — create and publish an OT",
+                "  /editot — edit an open OT",
+                "  /status /summary /export — inspect signups",
+                "  /closesignup — close signups with admin review",
+                "  /disableday — close selected days",
+                "  /remove — remove an agent's signup",
+                "  /cancelot — delete an OT event and all its signups",
+                "  /addadmin /removeadmin /listadmins — manage admins",
+            ]
+    except Exception:
+        pass
+
+    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
 
 
 async def my_ot(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1377,7 +1496,33 @@ async def my_ot(update: Update, context: ContextTypes.DEFAULT_TYPE):
             label = _hours_label(s.day, hrs)
             lines.append(f"  • {s.day}: *{label}* — {class_label}")
         lines.append("")
-    
+
+    closed_signups = await sync_to_async(list)(
+        OTSignup.objects.filter(agent=agent, ot_event__is_open=False)
+        .select_related("ot_event")
+        .order_by("-confirmed_at")[:30]
+    )
+    if closed_signups:
+        closed_by_event = defaultdict(list)
+        closed_event_by_id = {}
+        for s in closed_signups:
+            eid = s.ot_event_id
+            closed_by_event[eid].append(s)
+            closed_event_by_id[eid] = s.ot_event
+        lines.append("*Closed OT History (read-only)*")
+        for event_id, event_signups in closed_by_event.items():
+            event = closed_event_by_id[event_id]
+            lines.append(f"  {_esc(event.title)}:")
+            for s in sorted(
+                event_signups,
+                key=lambda s: (_DAY_INDEX.get(s.day, 99), s.confirmed_at),
+            ):
+                class_label = dict(CLASS_TYPES).get(s.class_type, s.class_type)
+                lines.append(
+                    f"    • {s.day}: {_hours_label(s.day, float(s.hours))} — {class_label}"
+                )
+        lines.append("")
+
     lines.append("You cannot cancel your confirmed signups. Contact an admin if you need to make changes.")
     
     await update.message.reply_text(
