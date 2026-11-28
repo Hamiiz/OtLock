@@ -4,6 +4,14 @@ Django models for the OT Signup Bot.
 from django.db import models
 
 
+DEFAULT_CLASS_CODES = ["DIALER", "IB", "TOPLIST", "SUPERVISOR"]
+
+
+def default_allowed_classes():
+    """All class types may sign up unless an admin narrows an OT down."""
+    return list(DEFAULT_CLASS_CODES)
+
+
 class OTEvent(models.Model):
     """An overtime event created by an admin."""
 
@@ -22,6 +30,13 @@ class OTEvent(models.Model):
         default=list,
         blank=True,
         help_text="Day names currently closed to new signups (e.g. ['Monday']). Existing signups for these days are preserved.",
+    )
+    # Class types allowed to sign up for this OT. Legacy rows with [] are
+    # treated as "all classes" by allowed_class_codes below.
+    allowed_classes = models.JSONField(
+        default=default_allowed_classes,
+        blank=True,
+        help_text="Class codes allowed to sign up (e.g. ['IB', 'SUPERVISOR']).",
     )
     deadline = models.DateTimeField(
         null=True, blank=True,
@@ -50,6 +65,12 @@ class OTEvent(models.Model):
         if self.max_agents is None:
             return False
         return self.unique_agent_count >= self.max_agents
+
+    @property
+    def allowed_class_codes(self):
+        """Return allowed class codes, treating an empty legacy value as all."""
+        codes = self.allowed_classes or []
+        return [code for code in DEFAULT_CLASS_CODES if code in codes] or list(DEFAULT_CLASS_CODES)
 
 
 class Agent(models.Model):

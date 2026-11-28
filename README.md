@@ -17,7 +17,8 @@ A sleek, responsive, glassmorphism-themed web interface for management:
 ### 2. The Private Telegram Agent Experience
 To reduce spam in the main group channel, the bot is explicitly configured to **only process commands in Private Direct Messages**. 
 - Agents start by messaging the bot directly. 
-- Features interactive inline keyboards for choosing Days, Hours, and Class Types (Dialer, IB, Toplists).
+- Features interactive keyboards for choosing Days, Hours, and Class Types (Dialer, IB, Toplist, Supervisor).
+- Selected days are shown at a glance with ✅ markers and a live count in the day picker.
 - The Telegram auto-complete command menu (`/star`, `/myot`) is injected directly into Private DM contexts and **erased** from the main group chat contexts. 
 
 ### 3. Deep Administrative Bot Tools
@@ -88,8 +89,8 @@ uvicorn tgbot.asgi:application --reload --port 8000
 ### Administrator Commands (Private DM Only)
 | Command | Description |
 |---|---|
-| `/newot` | Wizard to create and announce a new multi-day OT event. |
-| `/editot` | Interactive wizard that modifies the active OT (adds/removes days and shifts) and securely updates the original announcement without spamming the group. |
+| `/newot` | Wizard to create and announce a new multi-day OT event, including which classes may sign up. |
+| `/editot` | Interactive wizard that modifies the active OT (days, shifts, and allowed classes) and securely updates the original announcement without spamming the group. |
 | `/status` | View the compiled signup table for a selected OT. |
 | `/remove` | Force-remove specific agent signups and notify the affected agent. |
 | `/closesignup` | Close a selected OT, disable its Sign Up button, and DM admins the editable final list. Admins can remove people inline, then publish the final list once; the CSV is generated and sent only after that confirmation. |

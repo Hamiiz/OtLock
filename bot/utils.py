@@ -10,6 +10,8 @@ from typing import List
 from django.conf import settings
 from django.utils import timezone
 
+from bot.models import DEFAULT_CLASS_CODES, default_allowed_classes
+
 from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -110,6 +112,42 @@ CLASS_TYPES = [
     ("TOPLIST", "Toplist"),
     ("SUPERVISOR", "Supervisor"),
 ]
+
+
+def normalize_class_codes(codes) -> list[str]:
+    """Keep only valid class codes in the canonical display order."""
+    selected = set(codes or [])
+    return [code for code in DEFAULT_CLASS_CODES if code in selected]
+
+
+def class_code_labels(codes) -> list[str]:
+    """Return human-readable labels for the given class codes."""
+    selected = normalize_class_codes(codes)
+    labels = dict(CLASS_TYPES)
+    return [labels.get(code, code) for code in selected]
+
+
+def class_summary(codes) -> str:
+    """One-line summary used in announcements and wizard review screens."""
+    return ", ".join(class_code_labels(codes)) or "None"
+
+
+def admin_class_keyboard(selected) -> InlineKeyboardMarkup:
+    """Admin multi-select for which classes may sign up for an OT."""
+    selected_codes = normalize_class_codes(selected)
+    buttons = [
+        [
+            InlineKeyboardButton(
+                f"{'✅' if code in selected_codes else '◻️'} {label}",
+                callback_data=f"class_toggle:{code}",
+            )
+        ]
+        for code, label in CLASS_TYPES
+    ]
+    buttons.append([
+        InlineKeyboardButton("Done - Use selected classes", callback_data="classes_done")
+    ])
+    return InlineKeyboardMarkup(buttons)
 
 
 def days_keyboard(selected: List[str], available: List[str] = None) -> InlineKeyboardMarkup:
@@ -223,10 +261,21 @@ def _hours_label(day: str, hours: float) -> str:
     return f"{int(hours) if hours == int(hours) else hours} hrs"
 
 
-def class_keyboard(session_id: str) -> InlineKeyboardMarkup:
+def class_keyboard(
+    session_id: str, allowed_codes: list[str] | None = None
+) -> InlineKeyboardMarkup:
+    """Legacy inline class keyboard, restricted to the OT's allowed classes."""
+    codes = normalize_class_codes(
+        allowed_codes if allowed_codes is not None else default_allowed_classes()
+    )
+    labels = dict(CLASS_TYPES)
     buttons = [
-        [InlineKeyboardButton(label, callback_data=f"uclass:{session_id}:{code}")]
-        for code, label in CLASS_TYPES
+        [
+            InlineKeyboardButton(
+                labels.get(code, code), callback_data=f"uclass:{session_id}:{code}"
+            )
+        ]
+        for code in codes
     ]
     return InlineKeyboardMarkup(buttons)
 
@@ -256,10 +305,21 @@ def user_event_reply_keyboard(events) -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(buttons, resize_keyboard=True, one_time_keyboard=False)
 
 
-def user_days_reply_keyboard(available_days: list[str] | None = None) -> ReplyKeyboardMarkup:
-    """Reply keyboard for day toggling + completion."""
+def user_days_reply_keyboard(
+    available_days: list[str] | None = None,
+    selected_days: list[str] | None = None,
+) -> ReplyKeyboardMarkup:
+    """Reply keyboard for day toggling + completion.
+
+    Selected days use a prominent ✅ prefix so agents can see their choices at
+    a glance instead of trying to spot plain day names.
+    """
     days = available_days if available_days is not None else ALL_DAYS
-    buttons = [[KeyboardButton(day)] for day in days]
+    selected = set(selected_days or [])
+    buttons = [
+        [KeyboardButton(f"{'✅' if day in selected else '⬜'} {day}")]
+        for day in days
+    ]
     buttons.append([KeyboardButton("Done"), KeyboardButton("Exit")])
     return ReplyKeyboardMarkup(buttons, resize_keyboard=True, one_time_keyboard=False)
 
@@ -275,9 +335,15 @@ def user_hours_reply_keyboard(slots: list[float]) -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(buttons, resize_keyboard=True, one_time_keyboard=False)
 
 
-def user_class_reply_keyboard() -> ReplyKeyboardMarkup:
-    """Reply keyboard for class type selection."""
-    buttons = [[KeyboardButton(label)] for _code, label in CLASS_TYPES]
+def user_class_reply_keyboard(
+    allowed_codes: list[str] | None = None,
+) -> ReplyKeyboardMarkup:
+    """Reply keyboard for class selection, limited to this OT's allowed classes."""
+    codes = normalize_class_codes(
+        allowed_codes if allowed_codes is not None else default_allowed_classes()
+    )
+    labels = dict(CLASS_TYPES)
+    buttons = [[KeyboardButton(labels.get(code, code))] for code in codes]
     buttons.append([KeyboardButton("Exit")])
     return ReplyKeyboardMarkup(buttons, resize_keyboard=True, one_time_keyboard=False)
 
@@ -306,13 +372,15 @@ def format_announcement(event) -> str:
         deadline_str = f"\n*Signup closes:* {local_dl.strftime('%d %b %Y %H:%M')} EAT"
     disabled = list(getattr(event, "disabled_days", None) or [])
     disabled_str = f"\n*Closed days:* {', '.join(disabled)}" if disabled else ""
+    allowed_codes = getattr(event, "allowed_class_codes", None) or default_allowed_classes()
+    classes_str = f"\n*Allowed classes:* {class_summary(allowed_codes)}"
     max_label = "Max Agents" if event.max_agents else "Max Sign-ups"
     return (
         f"*OT ANNOUNCEMENT*\n\n"
         f"*{_esc(event.title)}*\n\n"
         f"*Available Days:*\n  {days_str}\n\n"
         f"*Time Slots:*\n{slots_block}\n\n"
-        f"*{max_label}:* {max_str}{deadline_str}{disabled_str}"
+        f"*{max_label}:* {max_str}{deadline_str}{classes_str}{disabled_str}"
     )
 
 

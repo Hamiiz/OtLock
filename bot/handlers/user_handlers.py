@@ -27,7 +27,7 @@ from telegram.ext import (
 )
 from telegram.constants import ParseMode
 
-from bot.models import Agent, OTEvent, OTSignup
+from bot.models import Agent, OTEvent, OTSignup, default_allowed_classes
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +40,7 @@ from bot.utils import (
     user_day_multi_keyboard,
     user_hour_keyboard,
     class_keyboard,
+    class_summary,
     confirm_keyboard,
     CLASS_TYPES,
     ALL_DAYS,
@@ -152,6 +153,9 @@ def _create_signup(agent, event, day, hours, class_type):
         # Server-side guard: reject signups for admin-disabled days.
         if day in (ev.disabled_days or []):
             return None, "day_disabled"
+        # Server-side guard: reject classes this OT does not accept.
+        if class_type not in ev.allowed_class_codes:
+            return None, "class_not_allowed"
         # Enforce one-open-OT-per-user rule at commit time as well.
         # This closes race windows between /start and final confirmation.
         duplicate_day = OTSignup.objects.filter(
@@ -351,6 +355,11 @@ async def _start_signup_flow(update: Update, context: ContextTypes.DEFAULT_TYPE,
     signed up for in order to add more days.
     """
     context.user_data.setdefault("wizard_session_id", _new_wizard_session_id())
+    # Snapshot the classes this OT accepts so both the message and inline
+    # class pickers stay in sync with the admin's configuration.
+    context.user_data["allowed_class_codes"] = list(
+        getattr(event, "allowed_class_codes", None) or default_allowed_classes()
+    )
 
     existing_agent = await _get_agent(update.effective_user.id)
 
@@ -413,7 +422,8 @@ async def _start_signup_flow(update: Update, context: ContextTypes.DEFAULT_TYPE,
             f"Welcome back, *{_esc(existing_agent.agent_name)}*!\n\n"
             f"Signing up for: *{_esc(event.title)}*{already_note}{blocked_note}\n\n"
             "*Step 2 of 5* — Select the days you want to work OT.\n"
-            "Tap a day to toggle it, then press Done.",
+            "✅ *Selected days: none yet*\n"
+            "Tap a day to toggle it, then press ✅ Done.",
             reply_markup=user_days_reply_keyboard(selectable_days),
             parse_mode=ParseMode.MARKDOWN,
         )
@@ -502,7 +512,8 @@ async def receive_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"Name saved: *{_esc(agent_name)}*{blocked_note}\n\n"
         "*Step 2 of 5* — Select the days you want to work OT.\n"
-        "Tap a day to toggle it, then press Done.",
+        "✅ *Selected days: none yet*\n"
+        "Tap a day to toggle it, then press ✅ Done.",
         reply_markup=user_days_reply_keyboard(event_days),
         parse_mode=ParseMode.MARKDOWN,
     )
@@ -510,7 +521,9 @@ async def receive_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def _parse_day_from_text(text: str, allowed_days: list[str]) -> str | None:
-    t = (text or "").strip().lower()
+    t = (text or "").strip()
+    # Reply-keyboard buttons now carry ✅/⬜ markers; strip those before matching.
+    t = re.sub(r"^[✅⬜◻️🚫\s]+", "", t).strip().lower()
     if not t:
         return None
     # Normalize by exact match (case-insensitive) against allowed day names.
@@ -609,10 +622,12 @@ async def pick_days_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         selected.append(day)
 
     ordered = _sorted_days(list(selected))
-    pretty = ", ".join(ordered) if ordered else "(none yet)"
+    pretty = ", ".join(ordered) if ordered else "none yet"
     await update.message.reply_text(
-        f"Selected days: {pretty}\n\nTap more days or press Done.",
-        reply_markup=user_days_reply_keyboard(allowed_days),
+        f"✅ *Selected days ({len(ordered)}/{len(allowed_days)}):* {pretty}\n\n"
+        "Tap more days to add/remove them, or press ✅ *Done* to continue.",
+        parse_mode=ParseMode.MARKDOWN,
+        reply_markup=user_days_reply_keyboard(allowed_days, selected),
     )
     return PICK_DAYS
 
@@ -676,9 +691,11 @@ async def pick_hours_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 async def _ask_class_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    allowed = context.user_data.get("allowed_class_codes") or default_allowed_classes()
     await update.message.reply_text(
-        "*Step 4 of 5* — Select your class type (applies to all your selected days):",
-        reply_markup=user_class_reply_keyboard(),
+        "*Step 4 of 5* — Select your class type (applies to all your selected days):\n"
+        f"Allowed for this OT: *{class_summary(allowed)}*",
+        reply_markup=user_class_reply_keyboard(allowed),
         parse_mode=ParseMode.MARKDOWN,
     )
     return PICK_CLASS
@@ -690,14 +707,16 @@ async def pick_class_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
         context.user_data.clear()
         return ConversationHandler.END
 
+    allowed = context.user_data.get("allowed_class_codes") or default_allowed_classes()
     text = (update.message.text or "").strip()
     if text.lower() in ("exit", "cancel"):
         return await cancel_signup(update, context)
     class_type = _parse_class_from_text(text)
-    if not class_type:
+    if not class_type or class_type not in allowed:
         await update.message.reply_text(
-            "Invalid class type. Tap one of the buttons.",
-            reply_markup=user_class_reply_keyboard(),
+            f"That class cannot sign up for this OT. Allowed: *{class_summary(allowed)}*",
+            reply_markup=user_class_reply_keyboard(allowed),
+            parse_mode=ParseMode.MARKDOWN,
         )
         return PICK_CLASS
 
@@ -793,6 +812,7 @@ async def confirm_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     skipped_disabled = []
     blocked_other_open = False
     event_full = False
+    class_not_allowed = False
 
     for day, hours in _sorted_day_hours(day_hours):
         already = await _already_signed_up_day(agent, event, day)
@@ -825,6 +845,9 @@ async def confirm_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data.clear()
             skipped_disabled.append(day)
             continue
+        elif status == "class_not_allowed":
+            class_not_allowed = True
+            break
         elif status in ("gone", "closed"):
             context.user_data.clear()
             await update.message.reply_text(
@@ -850,6 +873,12 @@ async def confirm_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(
                 f"Signups for {', '.join(skipped_disabled)} were closed by an admin while you were "
                 "choosing. No new days were saved. Send /start to pick again.",
+                reply_markup=ReplyKeyboardRemove(),
+            )
+        elif class_not_allowed:
+            await update.message.reply_text(
+                "The admin changed which classes can sign up for this OT while you were "
+                "choosing. Your class is no longer accepted. Send /start to choose again.",
                 reply_markup=ReplyKeyboardRemove(),
             )
         else:
@@ -1109,10 +1138,12 @@ async def pick_hours(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def _ask_class(query_or_msg, context: ContextTypes.DEFAULT_TYPE):
     """After all days have hours, ask for class type."""
+    allowed = context.user_data.get("allowed_class_codes") or default_allowed_classes()
     try:
         await query_or_msg.edit_message_text(
-            "Select your *class type* (applies to all your selected days):",
-            reply_markup=class_keyboard(context.user_data["wizard_session_id"]),
+            "Select your *class type* (applies to all your selected days):\n"
+            f"Allowed for this OT: *{class_summary(allowed)}*",
+            reply_markup=class_keyboard(context.user_data["wizard_session_id"], allowed),
             parse_mode=ParseMode.MARKDOWN,
         )
     except Exception as exc:
@@ -1146,6 +1177,19 @@ async def pick_class(update: Update, context: ContextTypes.DEFAULT_TYPE):
     session_ok = await _require_wizard_session(query, context, callback_session_id)
     if session_ok is not True:
         return session_ok
+    allowed = context.user_data.get("allowed_class_codes") or default_allowed_classes()
+    if class_type not in allowed:
+        # Stale inline keyboard from before an admin changed the allowed classes.
+        try:
+            await query.edit_message_text(
+                f"That class cannot sign up for this OT.\nAllowed: *{class_summary(allowed)}*",
+                reply_markup=class_keyboard(callback_session_id, allowed),
+                parse_mode=ParseMode.MARKDOWN,
+            )
+        except Exception as exc:
+            if not is_message_not_modified(exc):
+                logger.warning("Could not reject disallowed class selection: %s", exc)
+        return PICK_CLASS
     context.user_data["class_type"] = class_type
 
     # Build confirmation summary
@@ -1267,6 +1311,7 @@ async def confirm_signup(update: Update, context: ContextTypes.DEFAULT_TYPE):
     skipped_disabled = []
     blocked_other_open = False
     event_full = False
+    class_not_allowed = False
     for day, hours in _sorted_day_hours(day_hours):
         already = await _already_signed_up_day(agent, event, day)
         if not already:
@@ -1290,6 +1335,9 @@ async def confirm_signup(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 # Skip only that day and keep the rest of the selection.
                 skipped_disabled.append(day)
                 continue
+            elif status == "class_not_allowed":
+                class_not_allowed = True
+                break
             elif status == "duplicate_day":
                 context.user_data.clear()
                 await query.edit_message_text(
@@ -1343,6 +1391,11 @@ async def confirm_signup(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await query.edit_message_text(
                     f"Signups for {', '.join(skipped_disabled)} were closed by an admin "
                     "while you were choosing. No new days were saved. Send /start to pick again."
+                )
+            elif class_not_allowed:
+                await query.edit_message_text(
+                    "The admin changed which classes can sign up for this OT while you were "
+                    "choosing. Your class is no longer accepted. Send /start to choose again."
                 )
             else:
                 await query.edit_message_text("You were already signed up for all selected days.")

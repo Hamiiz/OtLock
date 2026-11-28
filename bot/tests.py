@@ -28,12 +28,15 @@ from bot.handlers.user_handlers import _create_signup, confirm_message, confirm_
 from bot.models import Agent, OTEvent, OTSignup
 from tgbot import asgi as asgi_module
 from bot.utils import (
+    admin_class_keyboard,
     announcement_keyboard,
     format_announcement,
     generate_csv,
     is_message_not_modified,
     split_text_for_telegram_messages,
+    user_class_reply_keyboard,
     user_day_multi_keyboard,
+    user_days_reply_keyboard,
     user_hour_keyboard,
     class_keyboard,
     confirm_keyboard,
@@ -293,6 +296,72 @@ class OTRegressionTests(TestCase):
         self.assertEqual(OTSignup.objects.filter(ot_event=event).count(), 1)
         self.assertFalse(OTEvent.objects.get(pk=event.id).is_open)
 
+    def test_create_signup_rejects_class_not_allowed_for_event(self):
+        event = self._make_event("Class Restricted OT")
+        event.allowed_classes = ["IB", "SUPERVISOR"]
+        event.save()
+
+        _, allowed_status = async_to_sync(_create_signup)(
+            agent=self.agent,
+            event=event,
+            day="Monday",
+            hours=2.0,
+            class_type="IB",
+        )
+        self.assertEqual(allowed_status, "created")
+
+        other_agent = Agent.objects.create(telegram_id=3333, agent_name="Agent Three")
+        _, denied_status = async_to_sync(_create_signup)(
+            agent=other_agent,
+            event=event,
+            day="Tuesday",
+            hours=2.0,
+            class_type="DIALER",
+        )
+        self.assertEqual(denied_status, "class_not_allowed")
+        self.assertEqual(OTSignup.objects.filter(ot_event=event).count(), 1)
+
+    def test_class_pickers_only_show_classes_allowed_for_event(self):
+        allowed = ["IB", "SUPERVISOR"]
+
+        inline_labels = [
+            btn.text
+            for row in class_keyboard("deadbeef", allowed).inline_keyboard
+            for btn in row
+        ]
+        self.assertEqual(inline_labels, ["IB", "Supervisor"])
+
+        reply_labels = [
+            btn.text
+            for row in user_class_reply_keyboard(allowed).keyboard
+            for btn in row
+        ]
+        self.assertEqual(reply_labels, ["IB", "Supervisor", "Exit"])
+
+        admin_labels = [
+            btn.text
+            for row in admin_class_keyboard(allowed).inline_keyboard
+            for btn in row
+        ]
+        self.assertEqual(
+            [label.replace("✅ ", "").replace("◻️ ", "") for label in admin_labels[:-1]],
+            ["Dialer", "IB", "Toplist", "Supervisor"],
+        )
+        self.assertTrue(admin_labels[1].startswith("✅"))
+        self.assertTrue(admin_labels[0].startswith("◻️"))
+
+    def test_day_picker_marks_selected_days_prominently(self):
+        keyboard = user_days_reply_keyboard(["Monday", "Tuesday"], ["Tuesday"])
+        labels = [btn.text for row in keyboard.keyboard for btn in row]
+        self.assertIn("✅ Tuesday", labels)
+        self.assertIn("⬜ Monday", labels)
+
+    def test_announcement_shows_allowed_classes(self):
+        event = self._make_event("Class Label OT")
+        event.allowed_classes = ["IB", "SUPERVISOR"]
+        event.save()
+        self.assertIn("*Allowed classes:* IB, Supervisor", format_announcement(event))
+
     def test_announcement_labels_max_agents_when_limit_is_set(self):
         event = self._make_event("Max Agents Label")
         event.max_agents = 5
@@ -321,6 +390,7 @@ class OTRegressionTests(TestCase):
                 "admin_final_time_slots": {"Monday": [2.0]},
                 "admin_max_agents": None,
                 "admin_pending_deadline": timezone.now() + timedelta(hours=1),
+                "admin_final_allowed_classes": ["IB", "SUPERVISOR"],
             },
             bot=AsyncMock(),
             job_queue=FakeJobQueue(),
@@ -338,6 +408,7 @@ class OTRegressionTests(TestCase):
             async_to_sync(publish_reviewed_event)(update, context)
 
         event = OTEvent.objects.get(title="zcvdfsdfvbnfh")
+        self.assertEqual(event.allowed_classes, ["IB", "SUPERVISOR"])
         group_calls = [
             call for call in context.bot.send_message.await_args_list
             if call.kwargs.get("chat_id") == -1001234567890

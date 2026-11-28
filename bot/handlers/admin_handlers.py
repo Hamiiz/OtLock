@@ -39,9 +39,12 @@ from telegram.error import TimedOut, NetworkError, BadRequest
 from django.conf import settings
 from django.core.cache import cache
 from django.utils import timezone
-from bot.models import OTEvent, OTSignup
+from bot.models import OTEvent, OTSignup, default_allowed_classes
 from bot.utils import (
     ALL_DAYS,
+    admin_class_keyboard,
+    class_summary,
+    normalize_class_codes,
     days_keyboard,
     slot_keyboard_weekday,
     slot_keyboard_weekend,
@@ -66,6 +69,7 @@ ASK_SLOT_CUSTOM = 3
 ASK_MAX = 4
 ASK_DEADLINE = 5
 ASK_REVIEW = 6
+ASK_CLASSES = 7
 
 _DAY_INDEX = {d: i for i, d in enumerate(ALL_DAYS)}
 
@@ -197,6 +201,8 @@ _ADMIN_WIZARD_KEYS = (
     "admin_final_days",
     "admin_final_time_slots",
     "admin_pending_deadline",
+    "admin_allowed_classes",
+    "admin_final_allowed_classes",
     "admin_disableday_pending",
 )
 
@@ -224,7 +230,9 @@ def admin_only(func):
 
 
 @sync_to_async
-def _create_event(title, telegram_id, days, time_slots, max_agents, deadline=None):
+def _create_event(
+    title, telegram_id, days, time_slots, max_agents, deadline=None, allowed_classes=None
+):
     return OTEvent.objects.create(
         title=title,
         created_by_telegram_id=telegram_id,
@@ -232,12 +240,13 @@ def _create_event(title, telegram_id, days, time_slots, max_agents, deadline=Non
         time_slots=time_slots,
         max_agents=max_agents,
         deadline=deadline,
+        allowed_classes=normalize_class_codes(allowed_classes),
         group_chat_id=settings.GROUP_CHAT_ID,
     )
 
 
 @sync_to_async
-def _update_event(event_id, title, days, time_slots, max_agents, deadline):
+def _update_event(event_id, title, days, time_slots, max_agents, deadline, allowed_classes=None):
     """Updates an existing OTEvent and cascade deletes any signups spanning removed days."""
     event = OTEvent.objects.get(pk=event_id)
     event.title = title
@@ -245,6 +254,8 @@ def _update_event(event_id, title, days, time_slots, max_agents, deadline):
     event.time_slots = time_slots
     event.max_agents = max_agents
     event.deadline = deadline
+    if allowed_classes is not None:
+        event.allowed_classes = normalize_class_codes(allowed_classes)
     event.save()
     
     # Remove any signups for days that were just removed
@@ -815,6 +826,7 @@ async def _init_edit_flow(update: Update, context: ContextTypes.DEFAULT_TYPE, ev
     context.user_data["admin_time_slots"] = event.time_slots.copy()
     context.user_data["admin_max_agents"] = event.max_agents
     context.user_data["admin_existing_deadline"] = event.deadline
+    context.user_data["admin_allowed_classes"] = list(event.allowed_class_codes)
     context.user_data["admin_is_editing"] = True
 
     msg = f"Editing OT: *{_esc(event.title)}*\n\nEnter the new title (or type `skip` to keep current):"
@@ -832,6 +844,7 @@ async def newot_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     _clear_admin_wizard(context)
     context.user_data["admin_is_editing"] = False
+    context.user_data["admin_allowed_classes"] = default_allowed_classes()
     await update.message.reply_text(
         "Creating a new OT event.\n\nPlease enter the *title* for this OT (e.g. 'Monday Night Shift'):",
         parse_mode=ParseMode.MARKDOWN,
@@ -855,6 +868,7 @@ async def receive_title(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Please enter a valid title.")
         return ASK_TITLE
     context.user_data["admin_title"] = title
+    context.user_data.setdefault("admin_allowed_classes", default_allowed_classes())
 
     # Allow overlapping OT schedules across different shifts/groups.
     from bot.utils import ALL_DAYS
@@ -1035,8 +1049,102 @@ async def receive_max_agents(update: Update, context: ContextTypes.DEFAULT_TYPE)
     return ASK_DEADLINE
 
 
+async def _ask_allowed_classes(target, context, *, use_edit: bool = False):
+    """Admin step: choose which agent classes may sign up for this OT."""
+    selected = normalize_class_codes(
+        context.user_data.get("admin_allowed_classes") or default_allowed_classes()
+    )
+    context.user_data["admin_allowed_classes"] = selected
+    text = (
+        "*Class access* — choose who can sign up for this OT.\n\n"
+        "All classes are selected by default. Tap a class to add/remove it, "
+        "then press Done."
+    )
+    markup = admin_class_keyboard(selected)
+    if use_edit:
+        await target.edit_message_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=markup)
+    else:
+        await target.reply_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=markup)
+    return ASK_CLASSES
+
+
+async def toggle_admin_class(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await _answer_query(query)
+    code = query.data.split(":", 1)[1].upper()
+    selected = normalize_class_codes(
+        context.user_data.get("admin_allowed_classes") or default_allowed_classes()
+    )
+    if code in selected:
+        selected.remove(code)
+    else:
+        selected.append(code)
+    context.user_data["admin_allowed_classes"] = normalize_class_codes(selected)
+    try:
+        await _tg_call(lambda: query.edit_message_reply_markup(
+            reply_markup=admin_class_keyboard(context.user_data["admin_allowed_classes"])
+        ))
+    except Exception as exc:
+        if not is_message_not_modified(exc):
+            raise
+    return ASK_CLASSES
+
+
+async def classes_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await _answer_query(query)
+    selected = normalize_class_codes(context.user_data.get("admin_allowed_classes"))
+    if not selected:
+        await _answer_query(query, "Select at least one class!", show_alert=True)
+        return ASK_CLASSES
+    context.user_data["admin_final_allowed_classes"] = selected
+    return await _show_admin_review(query, context, use_edit=True)
+
+
+async def _show_admin_review(target, context, *, use_edit: bool = False):
+    editing = bool(context.user_data.get("admin_is_editing"))
+    title = context.user_data["admin_title"]
+    days = context.user_data["admin_final_days"]
+    ordered_time_slots = context.user_data["admin_final_time_slots"]
+    deadline = context.user_data.get("admin_pending_deadline")
+    max_agents = context.user_data.get("admin_max_agents")
+    allowed_codes = normalize_class_codes(
+        context.user_data.get("admin_final_allowed_classes")
+        or context.user_data.get("admin_allowed_classes")
+        or default_allowed_classes()
+    )
+
+    slot_lines = [
+        f"  • {day}: " + " / ".join(f"{int(float(s))}h" for s in sorted(set(slots)))
+        for day, slots in ordered_time_slots.items()
+    ]
+    review_lines = [
+        f"*Review {'Edit' if editing else 'New OT'}*",
+        "",
+        f"*Title:* {_esc(title)}",
+        f"*Days:* {', '.join(days)}",
+        "*Slots:*",
+        *slot_lines,
+        f"*Max agents:* {max_agents if max_agents else 'Unlimited'}",
+        f"*Allowed classes:* {class_summary(allowed_codes)}",
+        f"*Closes:* {_deadline_label(deadline)}",
+        "",
+        "Publish this to the announcement group?",
+    ]
+    text = "\n".join(review_lines)
+    if use_edit:
+        await target.edit_message_text(
+            text, parse_mode=ParseMode.MARKDOWN, reply_markup=_review_keyboard()
+        )
+    else:
+        await target.reply_text(
+            text, parse_mode=ParseMode.MARKDOWN, reply_markup=_review_keyboard()
+        )
+    return ASK_REVIEW
+
+
 async def receive_deadline(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Parse the deadline and show a review screen before publishing."""
+    """Parse the deadline, then ask which classes may sign up."""
     if not _wizard_has_valid_schedule(context):
         return await _restart_day_selection(update.message, context)
 
@@ -1059,7 +1167,6 @@ async def receive_deadline(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return ASK_DEADLINE
 
-    title = context.user_data["admin_title"]
     days = _sorted_days(list(context.user_data["admin_selected_days"]))
     time_slots = context.user_data["admin_time_slots"]
 
@@ -1072,29 +1179,7 @@ async def receive_deadline(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["admin_final_time_slots"] = ordered_time_slots
     context.user_data["admin_pending_deadline"] = deadline
 
-    slot_lines = [
-        f"  • {day}: " + " / ".join(f"{int(float(s))}h" for s in sorted(set(slots)))
-        for day, slots in ordered_time_slots.items()
-    ]
-    max_agents = context.user_data.get("admin_max_agents")
-    review_lines = [
-        f"*Review {'Edit' if editing else 'New OT'}*",
-        "",
-        f"*Title:* {_esc(title)}",
-        f"*Days:* {', '.join(days)}",
-        "*Slots:*",
-        *slot_lines,
-        f"*Max agents:* {max_agents if max_agents else 'Unlimited'}",
-        f"*Closes:* {_deadline_label(deadline)}",
-        "",
-        "Publish this to the announcement group?",
-    ]
-    await update.message.reply_text(
-        "\n".join(review_lines),
-        parse_mode=ParseMode.MARKDOWN,
-        reply_markup=_review_keyboard(),
-    )
-    return ASK_REVIEW
+    return await _ask_allowed_classes(update.message, context)
 
 
 async def publish_reviewed_event(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1104,6 +1189,11 @@ async def publish_reviewed_event(update: Update, context: ContextTypes.DEFAULT_T
     ordered_time_slots = context.user_data["admin_final_time_slots"]
     max_agents = context.user_data.get("admin_max_agents")
     deadline = context.user_data.get("admin_pending_deadline")
+    allowed_classes = normalize_class_codes(
+        context.user_data.get("admin_final_allowed_classes")
+        or context.user_data.get("admin_allowed_classes")
+        or default_allowed_classes()
+    )
     uid = update.effective_user.id if update.effective_user else 0
 
     query = update.callback_query
@@ -1118,7 +1208,9 @@ async def publish_reviewed_event(update: Update, context: ContextTypes.DEFAULT_T
 
     edit_event_id = context.user_data.get("admin_edit_event_id")
     if edit_event_id:
-        event = await _update_event(edit_event_id, title, days, ordered_time_slots, max_agents, deadline)
+        event = await _update_event(
+            edit_event_id, title, days, ordered_time_slots, max_agents, deadline, allowed_classes
+        )
         announcement = format_announcement(event)
         keyboard = announcement_keyboard(await resolve_bot_username(context.bot), event.id)
         if getattr(event, "announcement_message_id", None):
@@ -1136,10 +1228,13 @@ async def publish_reviewed_event(update: Update, context: ContextTypes.DEFAULT_T
         confirmation = (
             f"✅ OT Event *{_esc(title)}* updated.\n"
             f"Days: {', '.join(days)}\n"
+            f"Classes: {class_summary(allowed_classes)}\n"
             f"Closes: {_deadline_label(deadline)}"
         )
     else:
-        event = await _create_event(title, uid, days, ordered_time_slots, max_agents, deadline)
+        event = await _create_event(
+            title, uid, days, ordered_time_slots, max_agents, deadline, allowed_classes
+        )
         announcement = format_announcement(event)
         keyboard = announcement_keyboard(await resolve_bot_username(context.bot), event.id)
         msg = await _tg_call(lambda: context.bot.send_message(
@@ -1152,6 +1247,7 @@ async def publish_reviewed_event(update: Update, context: ContextTypes.DEFAULT_T
         confirmation = (
             f"✅ OT Event *{_esc(title)}* published!\n"
             f"Days: {', '.join(days)}\n"
+            f"Classes: {class_summary(allowed_classes)}\n"
             f"Closes: {_deadline_label(deadline)}\n\n"
             "Use /closesignup to close manually, or it will auto-close at the deadline."
         )
@@ -2173,6 +2269,10 @@ def build_admin_conversation() -> ConversationHandler:
             ASK_DEADLINE: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, receive_deadline),
                 CommandHandler("skip", receive_deadline),
+            ],
+            ASK_CLASSES: [
+                CallbackQueryHandler(toggle_admin_class, pattern=r"^class_toggle:"),
+                CallbackQueryHandler(classes_done, pattern=r"^classes_done$"),
             ],
             ASK_REVIEW: [
                 CallbackQueryHandler(review_publish_callback, pattern=r"^review_publish$"),
