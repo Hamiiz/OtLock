@@ -14,10 +14,23 @@ SECRET_KEY = os.environ.get("SECRET_KEY", "insecure-dev-key-change-me")
 
 DEBUG = os.environ.get("DEBUG", "True") == "True"
 
-ALLOWED_HOSTS = os.environ.get("ALLOWED_HOSTS", "*").split(",")
+_allowed_hosts_env = os.environ.get("ALLOWED_HOSTS")
+if _allowed_hosts_env is None:
+    ALLOWED_HOSTS = ["*"]
+else:
+    # Render uses a generated onrender.com hostname. Earlier deployments only
+    # allowed the Fly hostname, which made every request (including Telegram's
+    # webhook POSTs) fail with Django's 400 DisallowedHost response.
+    ALLOWED_HOSTS = list(dict.fromkeys([
+        *[host.strip() for host in _allowed_hosts_env.split(",") if host.strip()],
+        "otlock-1.onrender.com",
+        ".onrender.com",
+    ]))
 
 CSRF_TRUSTED_ORIGINS = [
     "https://otlock.fly.dev",
+    "https://otlock-1.onrender.com",
+    "https://*.onrender.com",
     "http://127.0.0.1:8000",
     "http://localhost:8000",
 ]
