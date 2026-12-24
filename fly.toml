@@ -1,15 +1,13 @@
-# fly.toml app configuration file generated for otlock on 2026-03-28T20:34:52Z
+# fly.toml app configuration file generated for otlock on 2026-12-24T07:55:57Z
 #
-# See https://fly.io/docs/reference/configuration/ for information about how to use this file.
+# See https://docs.fly.io/reference/configuration for information about how to use this file.
 #
 
 app = 'otlock'
-primary_region = 'ams'
+primary_region = 'cdg'
 console_command = '/code/manage.py shell'
 
 [build]
-
-
 
 [env]
   PORT = '8000'
@@ -17,7 +15,7 @@ console_command = '/code/manage.py shell'
 [http_service]
   internal_port = 8000
   force_https = true
-  auto_stop_machines = 'off'
+  auto_stop_machines = 'stop'
   auto_start_machines = true
   min_machines_running = 1
   processes = ['app']
